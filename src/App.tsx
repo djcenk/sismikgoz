@@ -311,6 +311,7 @@ export default function App() {
   };
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const appVersion = data?.appVersion || '1.0.0';
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#080B12] text-slate-900 dark:text-slate-100 flex flex-col">
@@ -321,9 +322,12 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('map')}
-            className="text-lg font-display font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-lg font-display font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer flex items-baseline gap-2"
           >
-            SismikGöz
+            <span>SismikGöz</span>
+            <span className="text-xs font-mono font-normal tabular-nums text-slate-400">
+              v{appVersion}
+            </span>
           </button>
 
           {/* Zone 2: Clean Single-line Nav Links */}
@@ -830,7 +834,7 @@ export default function App() {
       <footer className="border-t border-slate-200 dark:border-slate-800 px-6 py-4 text-xs text-slate-500 dark:text-slate-400">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <span>
-            SismikGöz · Veri Kaynakları: B.Ü. Kandilli Rasathanesi (KOERI) ve T.C. İçişleri Bakanlığı AFAD Deprem Dairesi
+            SismikGöz v{appVersion} · Veri Kaynakları: B.Ü. Kandilli Rasathanesi (KOERI) ve T.C. İçişleri Bakanlığı AFAD Deprem Dairesi
           </span>
           <span className="font-mono tabular-nums">
             Olasılıksal Analiz · Güncelleme Aralığı: 35s

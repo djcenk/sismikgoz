@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -12,6 +13,15 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+let APP_VERSION = '1.0.0';
+try {
+  const pkgRaw = fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8');
+  const pkg = JSON.parse(pkgRaw) as { version?: string };
+  if (pkg.version) APP_VERSION = pkg.version;
+} catch {
+  // Fallback to default version
+}
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -58,6 +68,7 @@ app.use(express.json());
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
+    version: APP_VERSION,
     timestamp: new Date().toISOString(),
     lastBackgroundSync: lastBackgroundSyncIso,
   });
@@ -77,7 +88,10 @@ app.get('/api/seismic/overview', async (req, res) => {
 
     const snapshot = await runOverviewCycle(windowDays, diameterKm);
 
-    res.json(snapshot);
+    res.json({
+      appVersion: APP_VERSION,
+      ...snapshot,
+    });
   } catch (err) {
     console.error('Failed to build seismic overview:', err);
     res.status(500).json({

@@ -191,6 +191,7 @@ export interface CriticalSurgeHitLog {
 }
 
 export interface ForecastResponse {
+  appVersion?: string;
   generatedAt: string;
   windowDays: number;
   diameterKm: number;
