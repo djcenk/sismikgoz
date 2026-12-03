@@ -1,0 +1,6 @@
+{
+  "name": "SismikGöz — Deprem İzleme ve Risk Tahmin Platformu",
+  "description": "Kandilli Rasathanesi ve AFAD verileriyle gerçek zamanlı deprem izleme, sismik aktivite artışı tespiti, anlık bildirimler ve tahminleme tabanlı risk haritaları.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
