@@ -6,6 +6,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { buildForecastSnapshot } from './server/forecastEngine.ts';
 import {
+  addWatchedRegion,
+  getRegionAlertSettings,
+  removeWatchedRegion,
+  savePushoverKeys,
+} from './server/regionAlerts.ts';
+import {
   getHistoricalAfadCatalog,
   getLiveSources,
   mergeKandilliAndAfad,
@@ -64,6 +70,39 @@ async function runBackgroundMonitorCycle() {
 }
 
 app.use(express.json());
+
+app.get('/api/region-alerts', (_req, res) => {
+  res.json(getRegionAlertSettings());
+});
+
+app.put('/api/region-alerts/pushover', (req, res) => {
+  const appToken = typeof req.body?.appToken === 'string' ? req.body.appToken : '';
+  const userKey = typeof req.body?.userKey === 'string' ? req.body.userKey : '';
+  savePushoverKeys(appToken, userKey);
+  res.json(getRegionAlertSettings());
+});
+
+app.post('/api/region-alerts', (req, res) => {
+  try {
+    const city = typeof req.body?.city === 'string' ? req.body.city : '';
+    const radiusKm = Number(req.body?.radiusKm);
+    addWatchedRegion(city, radiusKm);
+    res.status(201).json(getRegionAlertSettings());
+  } catch (err) {
+    const status = (err as { status?: number }).status ?? 400;
+    const message = err instanceof Error ? err.message : 'Bölge kaydedilemedi.';
+    res.status(status).json({ error: message });
+  }
+});
+
+app.delete('/api/region-alerts/:id', (req, res) => {
+  const removed = removeWatchedRegion(req.params.id);
+  if (!removed) {
+    res.status(404).json({ error: 'Bölge bulunamadı.' });
+    return;
+  }
+  res.json(getRegionAlertSettings());
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({

@@ -58,6 +58,66 @@ function minFaultProximity(lat: number, lon: number): { distKm: number; weighted
   return { distKm: minDist, weightedScore: Math.min(1, maxScore) };
 }
 
+export function riskLevelFromScore(riskScore: number): RiskLevel {
+  if (riskScore >= 72) return 'KRİTİK';
+  if (riskScore >= 52) return 'YÜKSEK';
+  if (riskScore >= 32) return 'ORTA';
+  return 'DÜŞÜK';
+}
+
+/** Same components and thresholds as regional forecasts (tectonic weight defaults to 1). */
+export function composeRiskScore(
+  bValue: number,
+  staLtaRatio: number,
+  maxMag30d: number,
+  activeSwarm: boolean,
+  tectonicWeight = 1,
+): { riskScore: number; riskLevel: RiskLevel } {
+  const bStressComponent = Math.max(0, Math.min(30, (1.15 - bValue) * 65));
+  const rateComponent = Math.min(28, staLtaRatio * 10);
+  const energyComponent = Math.min(24, maxMag30d * 4.5);
+  const swarmBonus = activeSwarm ? 14 : 0;
+  const riskScore = Number(
+    Math.min(
+      98,
+      Math.max(14, (bStressComponent + rateComponent + energyComponent + swarmBonus) * tectonicWeight),
+    ).toFixed(1),
+  );
+  return { riskScore, riskLevel: riskLevelFromScore(riskScore) };
+}
+
+export function assessCircleRisk(
+  catalog: EarthquakeEvent[],
+  swarms: SwarmAlert[],
+  centerLat: number,
+  centerLon: number,
+  radiusKm: number,
+  windowDays: number,
+  nowMs: number,
+): { riskScore: number; riskLevel: RiskLevel; trigger: EarthquakeEvent | null } {
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const thirtyDaysMs = 30 * oneDayMs;
+  const regionEvents = catalog.filter(
+    (e) => haversineKm(centerLat, centerLon, e.latitude, e.longitude) <= radiusKm,
+  );
+  const events24h = regionEvents.filter((e) => nowMs - e.timestamp <= oneDayMs).length;
+  const events30dList = regionEvents.filter((e) => nowMs - e.timestamp <= thirtyDaysMs);
+  const maxMag30d =
+    events30dList.length > 0 ? Math.max(...events30dList.map((e) => e.magnitude)) : 0;
+  const gr = estimateGutenbergRichter(regionEvents);
+  const avgDailyBaseline = Math.max(0.4, regionEvents.length / Math.max(7, windowDays));
+  const staLtaRatio = Number((events24h / avgDailyBaseline).toFixed(2));
+  const activeSwarm = swarms.some(
+    (sw) => haversineKm(centerLat, centerLon, sw.centerLat, sw.centerLon) <= radiusKm,
+  );
+  const scored = composeRiskScore(gr.bValue, staLtaRatio, maxMag30d, activeSwarm, 1);
+  const trigger =
+    events30dList.length > 0
+      ? events30dList.reduce((best, cur) => (cur.magnitude > best.magnitude ? cur : best))
+      : null;
+  return { ...scored, trigger };
+}
+
 export function estimateGutenbergRichter(events: EarthquakeEvent[]): {
   bValue: number;
   aValue: number;
@@ -495,22 +555,13 @@ function buildRegionalForecasts(
       Math.min(86, Math.max(0.3, (1 - Math.exp(-lambdaM50Daily * 30)) * 100)).toFixed(1),
     );
 
-    const bStressComponent = Math.max(0, Math.min(30, (1.15 - gr.bValue) * 65));
-    const rateComponent = Math.min(28, staLtaRatio * 10);
-    const energyComponent = Math.min(24, maxMag30d * 4.5);
-    const swarmBonus = activeSwarmInRegion ? 14 : 0;
-
-    const riskScore = Number(
-      Math.min(
-        98,
-        Math.max(14, (bStressComponent + rateComponent + energyComponent + swarmBonus) * reg.tectonicWeight),
-      ).toFixed(1),
+    const { riskScore, riskLevel } = composeRiskScore(
+      gr.bValue,
+      staLtaRatio,
+      maxMag30d,
+      activeSwarmInRegion,
+      reg.tectonicWeight,
     );
-
-    let riskLevel: RiskLevel = 'DÜŞÜK';
-    if (riskScore >= 72) riskLevel = 'KRİTİK';
-    else if (riskScore >= 52) riskLevel = 'YÜKSEK';
-    else if (riskScore >= 32) riskLevel = 'ORTA';
 
     const energyReleasedMJ24h = Number(
       (events24hList.reduce((s, e) => s + e.energyJoules, 0) / 1e6).toFixed(2),
@@ -791,7 +842,7 @@ function buildTimeSeries(
   return { hourlySeries: hourlyBuckets, dailySeries: dailyBuckets };
 }
 
-export function buildForecastSnapshot(params: {
+export async function buildForecastSnapshot(params: {
   mergedRecent: EarthquakeEvent[];
   historicalCatalog: EarthquakeEvent[];
   kandilliCount: number;
@@ -802,7 +853,7 @@ export function buildForecastSnapshot(params: {
   sourceHealth: SourceHealth;
   windowDays: number;
   diameterKm?: number;
-}): ForecastResponse {
+}): Promise<ForecastResponse> {
   const nowMs = Date.now();
   const {
     mergedRecent,
@@ -837,6 +888,18 @@ export function buildForecastSnapshot(params: {
   const regionalForecasts = buildRegionalForecasts(fullCatalog, swarms, windowDays, nowMs, radiusKm);
   const riskGrid = buildRiskGrid(fullCatalog, swarms, regionalForecasts, windowDays, nowMs);
   const { hourlySeries, dailySeries } = buildTimeSeries(fullCatalog, nowMs, windowDays);
+
+  try {
+    const { evaluateRegionAlerts } = await import('./regionAlerts.ts');
+    await evaluateRegionAlerts({
+      events: fullCatalog,
+      swarms,
+      windowDays,
+      nowMs,
+    });
+  } catch (err) {
+    console.warn('Bölge bildirimi değerlendirmesi başarısız:', err);
+  }
 
   const maxMagnitude =
     fullCatalog.length > 0 ? Math.max(...fullCatalog.map((e) => e.magnitude)) : 0;

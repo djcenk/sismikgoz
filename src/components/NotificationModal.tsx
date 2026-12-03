@@ -1,6 +1,20 @@
 import { Bell, BellRing, Check, Volume2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { WATCHABLE_PROVINCES } from '../data/turkeyFaults';
-import type { AppNotification, NotificationSettings } from '../types/seismic';
+import type { AppNotification, NotificationSettings, RiskLevel } from '../types/seismic';
+
+interface WatchedRegionRow {
+  id: string;
+  city: string;
+  radiusKm: number;
+  lastNotifiedLevel: RiskLevel | null;
+}
+
+interface RegionAlertSettings {
+  pushoverAppToken: string;
+  pushoverUserKey: string;
+  regions: WatchedRegionRow[];
+}
 
 interface NotificationModalProps {
   isOpen: boolean;
@@ -25,6 +39,100 @@ export default function NotificationModal({
   notifications,
   onMarkAllRead,
 }: NotificationModalProps) {
+  const [regionCity, setRegionCity] = useState('');
+  const [regionRadius, setRegionRadius] = useState('50');
+  const [regions, setRegions] = useState<WatchedRegionRow[]>([]);
+  const [pushoverToken, setPushoverToken] = useState('');
+  const [pushoverUser, setPushoverUser] = useState('');
+  const [regionError, setRegionError] = useState<string | null>(null);
+  const [regionSaving, setRegionSaving] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    void fetch('/api/region-alerts')
+      .then((res) => res.json())
+      .then((data: RegionAlertSettings) => {
+        if (cancelled) return;
+        setRegions(Array.isArray(data.regions) ? data.regions : []);
+        setPushoverToken(data.pushoverAppToken ?? '');
+        setPushoverUser(data.pushoverUserKey ?? '');
+      })
+      .catch(() => {
+        if (!cancelled) setRegionError('Bölge ayarları alınamadı.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  const applySettings = (data: RegionAlertSettings) => {
+    setRegions(Array.isArray(data.regions) ? data.regions : []);
+    setPushoverToken(data.pushoverAppToken ?? '');
+    setPushoverUser(data.pushoverUserKey ?? '');
+    setRegionError(null);
+  };
+
+  const addRegion = async () => {
+    setRegionSaving(true);
+    setRegionError(null);
+    try {
+      const res = await fetch('/api/region-alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ city: regionCity, radiusKm: Number(regionRadius) }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRegionError(typeof data.error === 'string' ? data.error : 'Bölge eklenemedi.');
+        return;
+      }
+      applySettings(data);
+      setRegionCity('');
+    } catch {
+      setRegionError('Bölge eklenemedi.');
+    } finally {
+      setRegionSaving(false);
+    }
+  };
+
+  const removeRegion = async (id: string) => {
+    setRegionError(null);
+    try {
+      const res = await fetch(`/api/region-alerts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) {
+        setRegionError(typeof data.error === 'string' ? data.error : 'Bölge silinemedi.');
+        return;
+      }
+      applySettings(data);
+    } catch {
+      setRegionError('Bölge silinemedi.');
+    }
+  };
+
+  const savePushover = async () => {
+    setRegionSaving(true);
+    setRegionError(null);
+    try {
+      const res = await fetch('/api/region-alerts/pushover', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appToken: pushoverToken, userKey: pushoverUser }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRegionError('Pushover anahtarları kaydedilemedi.');
+        return;
+      }
+      applySettings(data);
+    } catch {
+      setRegionError('Pushover anahtarları kaydedilemedi.');
+    } finally {
+      setRegionSaving(false);
+    }
+  };
+
   if (!isOpen) return null;
 
   const toggleProvince = (province: string) => {
@@ -194,6 +302,118 @@ export default function NotificationModal({
                 );
               })}
             </div>
+          </div>
+
+          <div className="pb-5 border-b border-slate-200 dark:border-slate-800 space-y-4">
+            <div>
+              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Bölgeye göre Pushover bildirimi
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                İl merkezi ve yarıçap içindeki risk seviyesi yükselir veya düşerse (DÜŞÜK dahil) bir kez bildirilir.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                  Pushover API Token
+                </span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={pushoverToken}
+                  onChange={(e) => setPushoverToken(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                  Pushover Kullanıcı Anahtarı
+                </span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={pushoverUser}
+                  onChange={(e) => setPushoverUser(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              onClick={() => void savePushover()}
+              disabled={regionSaving}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              Pushover anahtarlarını kaydet
+            </button>
+
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="block flex-1 min-w-[10rem]">
+                <span className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                  İl
+                </span>
+                <input
+                  type="text"
+                  value={regionCity}
+                  onChange={(e) => setRegionCity(e.target.value)}
+                  placeholder="İstanbul"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <label className="block w-28">
+                <span className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                  Yarıçap (km)
+                </span>
+                <input
+                  type="number"
+                  min={5}
+                  max={500}
+                  value={regionRadius}
+                  onChange={(e) => setRegionRadius(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void addRegion()}
+                disabled={regionSaving || regionCity.trim().length === 0}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white transition-colors cursor-pointer disabled:opacity-60"
+              >
+                Ekle
+              </button>
+            </div>
+
+            {regionError && (
+              <p className="text-xs text-rose-500">{regionError}</p>
+            )}
+
+            {regions.length === 0 ? (
+              <div className="py-4 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                Henüz izlenen bölge yok.
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+                {regions.map((region) => (
+                  <li key={region.id} className="px-3 py-2 flex items-center justify-between gap-3">
+                    <span className="text-sm text-slate-800 dark:text-slate-100">
+                      {region.city} · {region.radiusKm} km
+                      <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
+                        {region.lastNotifiedLevel ? `Son seviye: ${region.lastNotifiedLevel}` : 'İlk ölçüm bekleniyor'}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void removeRegion(region.id)}
+                      className="text-xs text-rose-500 hover:underline cursor-pointer shrink-0"
+                    >
+                      Kaldır
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* Recent Notification Log */}
