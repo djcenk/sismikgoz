@@ -21,6 +21,7 @@ import type {
   SwarmAlert,
 } from './types/seismic';
 import { playAlertTone } from './utils/audioAlert';
+import { apiUrl } from './apiUrl';
 
 type ActiveTab = 'map' | 'forecast' | 'catalog';
 
@@ -131,7 +132,7 @@ export default function App() {
       const reqSeq = ++requestSeqRef.current;
       if (isManual) setRefreshing(true);
       try {
-        const res = await fetch(`/api/seismic/overview?days=${windowDays}&diameterKm=${diameterKm}`);
+        const res = await fetch(apiUrl(`/api/seismic/overview?days=${windowDays}&diameterKm=${diameterKm}`));
         if (!res.ok) {
           throw new Error(`Sunucu yanıt hatası (${res.status})`);
         }

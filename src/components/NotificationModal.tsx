@@ -2,6 +2,7 @@ import { Bell, BellRing, Check, Volume2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { WATCHABLE_PROVINCES } from '../data/turkeyFaults';
 import type { AppNotification, NotificationSettings, RiskLevel } from '../types/seismic';
+import { apiUrl } from '../apiUrl';
 
 interface WatchedRegionRow {
   id: string;
@@ -50,7 +51,7 @@ export default function NotificationModal({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    void fetch('/api/region-alerts')
+    void fetch(apiUrl('/api/region-alerts'))
       .then((res) => res.json())
       .then((data: RegionAlertSettings) => {
         if (cancelled) return;
@@ -77,7 +78,7 @@ export default function NotificationModal({
     setRegionSaving(true);
     setRegionError(null);
     try {
-      const res = await fetch('/api/region-alerts', {
+      const res = await fetch(apiUrl('/api/region-alerts'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ city: regionCity, radiusKm: Number(regionRadius) }),
@@ -99,7 +100,7 @@ export default function NotificationModal({
   const removeRegion = async (id: string) => {
     setRegionError(null);
     try {
-      const res = await fetch(`/api/region-alerts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const res = await fetch(apiUrl(`/api/region-alerts/${encodeURIComponent(id)}`), { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) {
         setRegionError(typeof data.error === 'string' ? data.error : 'Bölge silinemedi.');
@@ -115,7 +116,7 @@ export default function NotificationModal({
     setRegionSaving(true);
     setRegionError(null);
     try {
-      const res = await fetch('/api/region-alerts/pushover', {
+      const res = await fetch(apiUrl('/api/region-alerts/pushover'), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ appToken: pushoverToken, userKey: pushoverUser }),

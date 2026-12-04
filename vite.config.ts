@@ -3,9 +3,11 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {APP_BASE_PATH} from './basePath';
 
 export default defineConfig(() => {
   return {
+    base: `${APP_BASE_PATH}/`,
     plugins: [
       react(),
       tailwindcss(),

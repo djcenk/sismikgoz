@@ -4,6 +4,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { APP_BASE_PATH } from './basePath.ts';
 import { buildForecastSnapshot } from './server/forecastEngine.ts';
 import {
   addWatchedRegion,
@@ -71,18 +72,20 @@ async function runBackgroundMonitorCycle() {
 
 app.use(express.json());
 
-app.get('/api/region-alerts', (_req, res) => {
+const api = express.Router();
+
+api.get('/api/region-alerts', (_req, res) => {
   res.json(getRegionAlertSettings());
 });
 
-app.put('/api/region-alerts/pushover', (req, res) => {
+api.put('/api/region-alerts/pushover', (req, res) => {
   const appToken = typeof req.body?.appToken === 'string' ? req.body.appToken : '';
   const userKey = typeof req.body?.userKey === 'string' ? req.body.userKey : '';
   savePushoverKeys(appToken, userKey);
   res.json(getRegionAlertSettings());
 });
 
-app.post('/api/region-alerts', (req, res) => {
+api.post('/api/region-alerts', (req, res) => {
   try {
     const city = typeof req.body?.city === 'string' ? req.body.city : '';
     const radiusKm = Number(req.body?.radiusKm);
@@ -95,7 +98,7 @@ app.post('/api/region-alerts', (req, res) => {
   }
 });
 
-app.delete('/api/region-alerts/:id', (req, res) => {
+api.delete('/api/region-alerts/:id', (req, res) => {
   const removed = removeWatchedRegion(req.params.id);
   if (!removed) {
     res.status(404).json({ error: 'Bölge bulunamadı.' });
@@ -104,7 +107,7 @@ app.delete('/api/region-alerts/:id', (req, res) => {
   res.json(getRegionAlertSettings());
 });
 
-app.get('/api/health', (_req, res) => {
+api.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     version: APP_VERSION,
@@ -113,7 +116,7 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/seismic/overview', async (req, res) => {
+api.get('/api/seismic/overview', async (req, res) => {
   try {
     const rawDays = Number(req.query.days);
     const windowDays = Number.isFinite(rawDays)
@@ -139,6 +142,9 @@ app.get('/api/seismic/overview', async (req, res) => {
   }
 });
 
+app.use(api);
+app.use(APP_BASE_PATH, api);
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const httpServer = http.createServer(app);
@@ -158,10 +164,14 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    const sendIndex = (_req: express.Request, res: express.Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
-    });
+    };
+    app.use(APP_BASE_PATH, express.static(distDir));
+    app.use(express.static(distDir));
+    app.get(APP_BASE_PATH, sendIndex);
+    app.get(`${APP_BASE_PATH}/*`, sendIndex);
+    app.get('*', sendIndex);
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
