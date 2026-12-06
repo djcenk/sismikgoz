@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { TURKISH_CITY_COORDS, WATCHABLE_PROVINCES } from '../data/turkeyFaults';
+import { foldTurkish, TURKISH_PROVINCIAL_CENTERS } from '../../server/turkishCities';
 import type {
   AppNotification,
   NotificationSettings,
@@ -54,12 +55,20 @@ export default function NotificationModal({
   onMarkAllRead,
   onFocusPoint,
 }: NotificationModalProps) {
-  const sortedCities = useMemo(
-    () => [...TURKISH_CITY_COORDS].sort((a, b) => a.name.localeCompare(b.name, 'tr')),
-    [],
-  );
+  const sortedCities = useMemo(() => {
+    const aliasByName = new Map(
+      TURKISH_PROVINCIAL_CENTERS.map((city) => [foldTurkish(city.name), city.aliases ?? []]),
+    );
+    return [...TURKISH_CITY_COORDS]
+      .map((city) => ({
+        ...city,
+        aliases: aliasByName.get(foldTurkish(city.name)) ?? [],
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'tr'));
+  }, []);
 
   const [citySearch, setCitySearch] = useState('');
+  const [filterReady, setFilterReady] = useState(false);
   const [selectedCity, setSelectedCity] = useState('İstanbul');
   const [selectedDiameterKm, setSelectedDiameterKm] = useState(150);
   const [selectedRuleMag, setSelectedRuleMag] = useState(3.5);
@@ -70,15 +79,20 @@ export default function NotificationModal({
   const [savingKeys, setSavingKeys] = useState(false);
 
   const filteredCities = useMemo(() => {
-    const q = citySearch.trim().toLocaleLowerCase('tr-TR');
-    if (!q) return sortedCities;
-    return sortedCities.filter((c) => c.name.toLocaleLowerCase('tr-TR').includes(q));
+    const raw = citySearch.trim();
+    // Browser autofill can drop an email into the box; that must not hide the 81 il.
+    if (!raw || raw.includes('@')) return sortedCities;
+    const q = foldTurkish(raw);
+    return sortedCities.filter(
+      (c) =>
+        foldTurkish(c.name).includes(q) ||
+        c.aliases.some((alias) => foldTurkish(alias).includes(q)),
+    );
   }, [citySearch, sortedCities]);
 
   if (!isOpen) return null;
 
-  const activeCityChoice =
-    filteredCities.find((c) => c.name === selectedCity) || filteredCities[0] || sortedCities[0];
+  const activeCityChoice = sortedCities.find((c) => c.name === selectedCity) || sortedCities[0];
 
   const handleAddRegionWatch = async () => {
     if (!activeCityChoice) return;
@@ -210,27 +224,66 @@ export default function NotificationModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B0F18] border border-slate-200 dark:border-slate-800">
               <div className="sm:col-span-4 space-y-1">
-                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                <label
+                  htmlFor="sismikgoz-il-filtre"
+                  className="block text-[11px] font-medium text-slate-500 dark:text-slate-400"
+                >
                   Şehir Ara / Seç (81 İl)
                 </label>
-                <input
-                  type="text"
-                  value={citySearch}
-                  onChange={(e) => setCitySearch(e.target.value)}
-                  placeholder="Şehir filtrele..."
-                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-white dark:bg-[#0F141F] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
-                />
-                <select
-                  value={activeCityChoice?.name || ''}
-                  onChange={(e) => setSelectedCity(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-white dark:bg-[#0F141F] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
-                >
-                  {filteredCities.map((c) => (
-                    <option key={c.name} value={c.name}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                <form autoComplete="off" onSubmit={(e) => e.preventDefault()} className="space-y-1">
+                  <input
+                    id="sismikgoz-il-filtre"
+                    name="sismikgoz-il-filtre"
+                    type="search"
+                    inputMode="search"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    readOnly={!filterReady}
+                    onFocus={() => setFilterReady(true)}
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-controls="sismikgoz-il-listbox"
+                    aria-expanded="true"
+                    value={citySearch}
+                    onChange={(e) => setCitySearch(e.target.value.replace(/@.*/g, ''))}
+                    placeholder="İl adı yazın (ör. İstanbul, İzmit, Urfa)"
+                    className="w-full px-2.5 py-1.5 text-xs rounded-md bg-white dark:bg-[#0F141F] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                  />
+                  <div
+                    id="sismikgoz-il-listbox"
+                    role="listbox"
+                    aria-label="81 il"
+                    className="max-h-32 overflow-y-auto rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F141F]"
+                  >
+                    {filteredCities.length === 0 ? (
+                      <div className="px-2.5 py-1.5 text-xs text-slate-500">Eşleşen il yok</div>
+                    ) : (
+                      filteredCities.map((c) => {
+                        const active = c.name === activeCityChoice?.name;
+                        return (
+                          <button
+                            key={c.name}
+                            type="button"
+                            role="option"
+                            aria-selected={active}
+                            onClick={() => setSelectedCity(c.name)}
+                            className={`block w-full text-left px-2.5 py-1 text-xs cursor-pointer ${
+                              active
+                                ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-medium'
+                                : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {c.name}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Seçili il: {activeCityChoice?.name ?? '—'}
+                  </p>
+                </form>
               </div>
 
               <div className="sm:col-span-3 space-y-1">
