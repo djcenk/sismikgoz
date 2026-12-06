@@ -19,6 +19,7 @@ import {
   mergeKandilliAndAfad,
 } from './server/seismicService.ts';
 import type { NotificationSettingsSavePayload } from './src/types/seismic.ts';
+import { APP_BASE_PATH } from './basePath.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,6 +92,19 @@ async function runBackgroundMonitorCycle() {
 }
 
 app.use(express.json({ limit: '256kb' }));
+
+// Traefik keeps the /sismikgoz prefix. In production, rewrite it so /api and
+// /assets match the routes below whether or not the proxy strips the prefix.
+if (process.env.NODE_ENV === 'production') {
+  app.use((req, _res, next) => {
+    const url = req.url || '/';
+    if (url === APP_BASE_PATH || url.startsWith(`${APP_BASE_PATH}/`) || url.startsWith(`${APP_BASE_PATH}?`)) {
+      const stripped = url.slice(APP_BASE_PATH.length);
+      req.url = stripped.length > 0 ? stripped : '/';
+    }
+    next();
+  });
+}
 
 app.get('/api/health', (_req, res) => {
   res.json({
