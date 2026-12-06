@@ -134,21 +134,19 @@ export default function App() {
     setSettings(publicFields);
     cachePublicSettingsLocally(publicFields);
 
-    try {
-      const res = await fetch('/api/notifications/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as { settings?: NotificationSettings };
-        if (body.settings) {
-          setSettings(body.settings);
-          cachePublicSettingsLocally(body.settings);
-        }
-      }
-    } catch {
-      // Retain local optimistic settings if network hiccups
+    const res = await fetch(apiUrl('/api/notifications/settings'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      throw new Error('Bildirim ayarları kaydedilemedi.');
+    }
+    const body = (await res.json()) as { settings?: NotificationSettings };
+    if (body.settings) {
+      setSettings(body.settings);
+      cachePublicSettingsLocally(body.settings);
     }
   }, []);
 
@@ -157,7 +155,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/notifications/settings');
+        const res = await fetch(apiUrl('/api/notifications/settings'));
         if (!res.ok) return;
         const body = (await res.json()) as {
           settings?: NotificationSettings;
@@ -432,7 +430,7 @@ export default function App() {
     setPushoverTesting(true);
     setPushoverFeedback(null);
     try {
-      const res = await fetch('/api/notifications/test', {
+      const res = await fetch(apiUrl('/api/notifications/test'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -466,7 +464,7 @@ export default function App() {
   const handleMarkAllRead = async () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     try {
-      await fetch('/api/notifications/read', { method: 'POST' });
+      await fetch(apiUrl('/api/notifications/read'), { method: 'POST' });
     } catch {
       // Ignore network errors
     }

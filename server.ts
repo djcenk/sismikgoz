@@ -93,18 +93,16 @@ async function runBackgroundMonitorCycle() {
 
 app.use(express.json({ limit: '256kb' }));
 
-// Traefik keeps the /sismikgoz prefix. In production, rewrite it so /api and
-// /assets match the routes below whether or not the proxy strips the prefix.
-if (process.env.NODE_ENV === 'production') {
-  app.use((req, _res, next) => {
-    const url = req.url || '/';
-    if (url === APP_BASE_PATH || url.startsWith(`${APP_BASE_PATH}/`) || url.startsWith(`${APP_BASE_PATH}?`)) {
-      const stripped = url.slice(APP_BASE_PATH.length);
-      req.url = stripped.length > 0 ? stripped : '/';
-    }
-    next();
-  });
-}
+// Traefik keeps the /sismikgoz prefix. Rewrite it so /api and /assets match
+// the routes below whether or not the proxy strips the prefix.
+app.use((req, _res, next) => {
+  const url = req.url || '/';
+  if (url === APP_BASE_PATH || url.startsWith(`${APP_BASE_PATH}/`) || url.startsWith(`${APP_BASE_PATH}?`)) {
+    const stripped = url.slice(APP_BASE_PATH.length);
+    req.url = stripped.length > 0 ? stripped : '/';
+  }
+  next();
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -207,7 +205,11 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

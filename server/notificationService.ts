@@ -13,15 +13,62 @@ import type {
   RiskLevel,
   SwarmAlert,
 } from '../src/types/seismic.ts';
+import { resolveDataDir } from './dataDir.ts';
 import { estimateGutenbergRichter } from './forecastEngine.ts';
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
 
-const DATA_DIR = process.env.SISMIKGOZ_DATA_DIR
-  ? path.resolve(process.env.SISMIKGOZ_DATA_DIR)
-  : path.resolve(process.cwd(), '.data');
+function settingsPath() {
+  return path.join(resolveDataDir(), 'notification-settings.json');
+}
 
-const SETTINGS_PATH = path.join(DATA_DIR, 'notification-settings.json');
-const STATE_PATH = path.join(DATA_DIR, 'notification-state.json');
+function statePath() {
+  return path.join(resolveDataDir(), 'notification-state.json');
+}
+
+function regionAlertsPath() {
+  return path.join(resolveDataDir(), 'region-alerts.json');
+}
+
+function readRegionPushoverKeys(): { appToken: string; userKey: string } {
+  try {
+    const file = regionAlertsPath();
+    if (!fs.existsSync(file)) return { appToken: '', userKey: '' };
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      pushoverAppToken?: unknown;
+      pushoverUserKey?: unknown;
+    };
+    return {
+      appToken: typeof parsed.pushoverAppToken === 'string' ? parsed.pushoverAppToken : '',
+      userKey: typeof parsed.pushoverUserKey === 'string' ? parsed.pushoverUserKey : '',
+    };
+  } catch {
+    return { appToken: '', userKey: '' };
+  }
+}
+
+function writeRegionPushoverKeys(appToken: string, userKey: string) {
+  const file = regionAlertsPath();
+  let parsed: Record<string, unknown> = {
+    pushoverAppToken: '',
+    pushoverUserKey: '',
+    regions: [],
+  };
+  try {
+    if (fs.existsSync(file)) {
+      const existing = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        parsed = existing as Record<string, unknown>;
+      }
+    }
+  } catch {
+    // Keep a fresh store if the current file is unreadable.
+  }
+  parsed.pushoverAppToken = appToken;
+  parsed.pushoverUserKey = userKey;
+  if (!Array.isArray(parsed.regions)) parsed.regions = [];
+  ensureDataDir();
+  fs.writeFileSync(file, JSON.stringify(parsed, null, 2), 'utf8');
+}
 
 interface StoredNotificationSettings {
   browserEnabled: boolean;
@@ -84,16 +131,18 @@ let cachedSettings: StoredNotificationSettings | null = null;
 let cachedState: StoredNotificationState | null = null;
 
 function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dir = resolveDataDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
 }
 
 function loadSettings(): StoredNotificationSettings {
   if (cachedSettings) return cachedSettings;
   try {
-    if (fs.existsSync(SETTINGS_PATH)) {
-      const raw = fs.readFileSync(SETTINGS_PATH, 'utf8');
+    const settingsFile = settingsPath();
+    if (fs.existsSync(settingsFile)) {
+      const raw = fs.readFileSync(settingsFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoredNotificationSettings>;
       cachedSettings = {
         ...DEFAULT_STORED_SETTINGS,
@@ -114,7 +163,7 @@ function persistSettings(settings: StoredNotificationSettings) {
   cachedSettings = settings;
   try {
     ensureDataDir();
-    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf8');
+    fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2), 'utf8');
   } catch (err) {
     console.error('Bildirim ayarları diske yazılamadı:', err);
   }
@@ -123,8 +172,9 @@ function persistSettings(settings: StoredNotificationSettings) {
 function loadState(): StoredNotificationState {
   if (cachedState) return cachedState;
   try {
-    if (fs.existsSync(STATE_PATH)) {
-      const raw = fs.readFileSync(STATE_PATH, 'utf8');
+    const stateFile = statePath();
+    if (fs.existsSync(stateFile)) {
+      const raw = fs.readFileSync(stateFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoredNotificationState>;
       cachedState = {
         initialized: Boolean(parsed.initialized),
@@ -150,7 +200,7 @@ function persistState(state: StoredNotificationState) {
   cachedState = state;
   try {
     ensureDataDir();
-    fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
+    fs.writeFileSync(statePath(), JSON.stringify(state, null, 2), 'utf8');
   } catch (err) {
     console.error('Bildirim durum deposu diske yazılamadı:', err);
   }
@@ -170,8 +220,9 @@ function resolvePushoverCredentials(settings: StoredNotificationSettings): {
 } {
   const envUser = (process.env.PUSHOVER_USER_KEY || '').trim();
   const envToken = (process.env.PUSHOVER_API_TOKEN || '').trim();
-  const storedUser = (settings.pushoverUserKey || '').trim();
-  const storedToken = (settings.pushoverAppToken || '').trim();
+  const regionKeys = readRegionPushoverKeys();
+  const storedUser = (settings.pushoverUserKey || '').trim() || regionKeys.userKey.trim();
+  const storedToken = (settings.pushoverAppToken || '').trim() || regionKeys.appToken.trim();
 
   return {
     userKey: storedUser || envUser,
@@ -326,6 +377,9 @@ export function saveNotificationSettings(
   };
 
   persistSettings(next);
+  if (payload.clearPushoverCredentials || payload.pushoverUserKeyInput || payload.pushoverAppTokenInput) {
+    writeRegionPushoverKeys(nextAppToken, nextUserKey);
+  }
   return getPublicNotificationSettings();
 }
 

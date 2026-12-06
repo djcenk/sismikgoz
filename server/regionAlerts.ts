@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { EarthquakeEvent, RiskLevel, SwarmAlert } from '../src/types/seismic.ts';
+import { resolveDataDir } from './dataDir.ts';
 import { assessCircleRisk } from './forecastEngine.ts';
 import { resolveTurkishCity, UNKNOWN_CITY_MESSAGE } from './turkishCities.ts';
 
@@ -39,9 +40,7 @@ let memoryStore: RegionAlertStore | null = null;
 let missingKeyWarningLogged = false;
 
 function dataDir(): string {
-  return process.env.SISMIKGOZ_DATA_DIR
-    ? path.resolve(process.env.SISMIKGOZ_DATA_DIR)
-    : path.resolve(process.cwd(), '.data');
+  return resolveDataDir();
 }
 
 function storePath(): string {
