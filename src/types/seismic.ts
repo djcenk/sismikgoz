@@ -190,6 +190,18 @@ export interface CriticalSurgeHitLog {
   sourceMode: 'CANLI' | 'GEÇMİŞ_TARAMA';
 }
 
+export interface RegionWatchRule {
+  id: string;
+  cityName: string;
+  latitude: number;
+  longitude: number;
+  diameterKm: number;
+  minMagnitude: number;
+  notifyOnRiskChange: boolean;
+  lastRiskScore?: number;
+  lastRiskLevel?: RiskLevel;
+}
+
 export interface ForecastResponse {
   appVersion?: string;
   generatedAt: string;
@@ -206,6 +218,7 @@ export interface ForecastResponse {
   sourceHealth: SourceHealth;
   criticalSurgeWatches: CriticalSurgeWatch[];
   criticalSurgeHits: CriticalSurgeHitLog[];
+  recentNotifications?: AppNotification[];
 }
 
 export interface NotificationSettings {
@@ -213,12 +226,31 @@ export interface NotificationSettings {
   soundEnabled: boolean;
   minMagnitude: number;
   swarmAlertsEnabled: boolean;
+  riskChangeAlertsEnabled: boolean;
+  pushoverEnabled: boolean;
   watchedProvinces: string[];
+  regionWatches: RegionWatchRule[];
+  hasPushoverUserKey?: boolean;
+  hasPushoverAppToken?: boolean;
+  pushoverUserKeyMasked?: string | null;
+  pushoverAppTokenMasked?: string | null;
+  usingEnvPushover?: boolean;
+  lastPushoverStatus?: {
+    ok: boolean;
+    message: string;
+    at: string;
+  } | null;
+}
+
+export interface NotificationSettingsSavePayload extends NotificationSettings {
+  pushoverUserKeyInput?: string;
+  pushoverAppTokenInput?: string;
+  clearPushoverCredentials?: boolean;
 }
 
 export interface AppNotification {
   id: string;
-  type: 'EARTHQUAKE' | 'SWARM' | 'TEST';
+  type: 'EARTHQUAKE' | 'SWARM' | 'RISK_INCREASE' | 'RISK_DECREASE' | 'SURGE_HIT' | 'TEST';
   severity: AlertSeverity;
   title: string;
   message: string;
@@ -228,4 +260,5 @@ export interface AppNotification {
   longitude?: number;
   magnitude?: number;
   province?: string;
+  pushoverSent?: boolean;
 }

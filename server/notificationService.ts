@@ -1,0 +1,844 @@
+import fs from 'fs';
+import path from 'path';
+import { TURKISH_CITY_COORDS } from '../src/data/turkeyFaults.ts';
+import type {
+  AlertSeverity,
+  AppNotification,
+  CriticalSurgeHitLog,
+  EarthquakeEvent,
+  NotificationSettings,
+  NotificationSettingsSavePayload,
+  RegionalForecast,
+  RegionWatchRule,
+  RiskLevel,
+  SwarmAlert,
+} from '../src/types/seismic.ts';
+import { estimateGutenbergRichter } from './forecastEngine.ts';
+import { formatIstanbulTime, haversineKm } from './seismicService.ts';
+
+const DATA_DIR = process.env.SISMIKGOZ_DATA_DIR
+  ? path.resolve(process.env.SISMIKGOZ_DATA_DIR)
+  : path.resolve(process.cwd(), '.data');
+
+const SETTINGS_PATH = path.join(DATA_DIR, 'notification-settings.json');
+const STATE_PATH = path.join(DATA_DIR, 'notification-state.json');
+
+interface StoredNotificationSettings {
+  browserEnabled: boolean;
+  soundEnabled: boolean;
+  minMagnitude: number;
+  swarmAlertsEnabled: boolean;
+  riskChangeAlertsEnabled: boolean;
+  pushoverEnabled: boolean;
+  pushoverUserKey: string;
+  pushoverAppToken: string;
+  watchedProvinces: string[];
+  regionWatches: RegionWatchRule[];
+  lastPushoverStatus: {
+    ok: boolean;
+    message: string;
+    at: string;
+  } | null;
+}
+
+interface RegionRiskSnapshot {
+  score: number;
+  level: RiskLevel;
+  updatedAtMs: number;
+  name: string;
+}
+
+interface StoredNotificationState {
+  initialized: boolean;
+  notifiedEventIds: string[];
+  notifiedSwarmKeys: string[];
+  notifiedHitIds: string[];
+  regionRiskSnapshots: Record<string, RegionRiskSnapshot>;
+  alertHistory: AppNotification[];
+}
+
+const DEFAULT_STORED_SETTINGS: StoredNotificationSettings = {
+  browserEnabled: false,
+  soundEnabled: true,
+  minMagnitude: 3.5,
+  swarmAlertsEnabled: true,
+  riskChangeAlertsEnabled: true,
+  pushoverEnabled: false,
+  pushoverUserKey: '',
+  pushoverAppToken: '',
+  watchedProvinces: [],
+  regionWatches: [],
+  lastPushoverStatus: null,
+};
+
+const DEFAULT_STATE: StoredNotificationState = {
+  initialized: false,
+  notifiedEventIds: [],
+  notifiedSwarmKeys: [],
+  notifiedHitIds: [],
+  regionRiskSnapshots: {},
+  alertHistory: [],
+};
+
+let cachedSettings: StoredNotificationSettings | null = null;
+let cachedState: StoredNotificationState | null = null;
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+function loadSettings(): StoredNotificationSettings {
+  if (cachedSettings) return cachedSettings;
+  try {
+    if (fs.existsSync(SETTINGS_PATH)) {
+      const raw = fs.readFileSync(SETTINGS_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoredNotificationSettings>;
+      cachedSettings = {
+        ...DEFAULT_STORED_SETTINGS,
+        ...parsed,
+        watchedProvinces: Array.isArray(parsed.watchedProvinces) ? parsed.watchedProvinces : [],
+        regionWatches: Array.isArray(parsed.regionWatches) ? parsed.regionWatches : [],
+      };
+      return cachedSettings;
+    }
+  } catch (err) {
+    console.warn('Bildirim ayarları dosyası okunamadı, varsayılanlara dönüldü:', err);
+  }
+  cachedSettings = { ...DEFAULT_STORED_SETTINGS };
+  return cachedSettings;
+}
+
+function persistSettings(settings: StoredNotificationSettings) {
+  cachedSettings = settings;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Bildirim ayarları diske yazılamadı:', err);
+  }
+}
+
+function loadState(): StoredNotificationState {
+  if (cachedState) return cachedState;
+  try {
+    if (fs.existsSync(STATE_PATH)) {
+      const raw = fs.readFileSync(STATE_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoredNotificationState>;
+      cachedState = {
+        initialized: Boolean(parsed.initialized),
+        notifiedEventIds: Array.isArray(parsed.notifiedEventIds) ? parsed.notifiedEventIds : [],
+        notifiedSwarmKeys: Array.isArray(parsed.notifiedSwarmKeys) ? parsed.notifiedSwarmKeys : [],
+        notifiedHitIds: Array.isArray(parsed.notifiedHitIds) ? parsed.notifiedHitIds : [],
+        regionRiskSnapshots:
+          parsed.regionRiskSnapshots && typeof parsed.regionRiskSnapshots === 'object'
+            ? parsed.regionRiskSnapshots
+            : {},
+        alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : [],
+      };
+      return cachedState;
+    }
+  } catch (err) {
+    console.warn('Bildirim durum deposu okunamadı:', err);
+  }
+  cachedState = { ...DEFAULT_STATE };
+  return cachedState;
+}
+
+function persistState(state: StoredNotificationState) {
+  cachedState = state;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Bildirim durum deposu diske yazılamadı:', err);
+  }
+}
+
+function maskSecret(secret: string): string | null {
+  const trimmed = secret.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= 4) return '••••';
+  return `${'•'.repeat(Math.min(12, trimmed.length - 4))}${trimmed.slice(-4)}`;
+}
+
+function resolvePushoverCredentials(settings: StoredNotificationSettings): {
+  userKey: string;
+  appToken: string;
+  fromEnv: boolean;
+} {
+  const envUser = (process.env.PUSHOVER_USER_KEY || '').trim();
+  const envToken = (process.env.PUSHOVER_API_TOKEN || '').trim();
+  const storedUser = (settings.pushoverUserKey || '').trim();
+  const storedToken = (settings.pushoverAppToken || '').trim();
+
+  return {
+    userKey: storedUser || envUser,
+    appToken: storedToken || envToken,
+    fromEnv: Boolean((!storedUser && envUser) || (!storedToken && envToken)),
+  };
+}
+
+export function getPublicNotificationSettings(): NotificationSettings {
+  const s = loadSettings();
+  const state = loadState();
+  const creds = resolvePushoverCredentials(s);
+
+  const hydratedWatches = s.regionWatches.map((w) => {
+    const snap = state.regionRiskSnapshots[`watch_${w.id}`];
+    return snap
+      ? { ...w, lastRiskScore: snap.score, lastRiskLevel: snap.level }
+      : w;
+  });
+
+  return {
+    browserEnabled: s.browserEnabled,
+    soundEnabled: s.soundEnabled,
+    minMagnitude: s.minMagnitude,
+    swarmAlertsEnabled: s.swarmAlertsEnabled,
+    riskChangeAlertsEnabled: s.riskChangeAlertsEnabled,
+    pushoverEnabled: s.pushoverEnabled,
+    watchedProvinces: s.watchedProvinces,
+    regionWatches: hydratedWatches,
+    hasPushoverUserKey: Boolean(creds.userKey),
+    hasPushoverAppToken: Boolean(creds.appToken),
+    pushoverUserKeyMasked: maskSecret(creds.userKey),
+    pushoverAppTokenMasked: maskSecret(creds.appToken),
+    usingEnvPushover: creds.fromEnv,
+    lastPushoverStatus: s.lastPushoverStatus,
+  };
+}
+
+function sanitizeRegionWatches(rawList: unknown): RegionWatchRule[] {
+  if (!Array.isArray(rawList)) return [];
+  const cityLookup = new Map(
+    TURKISH_CITY_COORDS.map((c) => [c.name.toLocaleLowerCase('tr-TR'), c]),
+  );
+
+  const sanitized: RegionWatchRule[] = [];
+  for (const item of rawList.slice(0, 20)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<RegionWatchRule>;
+    const rawCity = typeof obj.cityName === 'string' ? obj.cityName.trim().slice(0, 60) : '';
+    if (!rawCity) continue;
+
+    const matchedCity = cityLookup.get(rawCity.toLocaleLowerCase('tr-TR'));
+    const lat = Number.isFinite(Number(obj.latitude)) ? Number(obj.latitude) : matchedCity?.lat;
+    const lon = Number.isFinite(Number(obj.longitude)) ? Number(obj.longitude) : matchedCity?.lon;
+    if (
+      lat === undefined ||
+      lon === undefined ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < 34 ||
+      lat > 43 ||
+      lon < 24 ||
+      lon > 46
+    ) {
+      continue;
+    }
+
+    const diameterKm = Number.isFinite(Number(obj.diameterKm))
+      ? Math.min(400, Math.max(50, Math.round(Number(obj.diameterKm))))
+      : 150;
+    const minMagnitude = Number.isFinite(Number(obj.minMagnitude))
+      ? Math.min(7.0, Math.max(1.5, Number(Number(obj.minMagnitude).toFixed(1))))
+      : 3.5;
+
+    const cleanId =
+      typeof obj.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(obj.id)
+        ? obj.id
+        : `rw_${matchedCity ? matchedCity.name : rawCity}_${diameterKm}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    sanitized.push({
+      id: cleanId,
+      cityName: matchedCity ? matchedCity.name : rawCity,
+      latitude: Number(lat.toFixed(4)),
+      longitude: Number(lon.toFixed(4)),
+      diameterKm,
+      minMagnitude,
+      notifyOnRiskChange: obj.notifyOnRiskChange !== false,
+    });
+  }
+
+  return sanitized;
+}
+
+export function saveNotificationSettings(
+  payload: Partial<NotificationSettingsSavePayload>,
+): NotificationSettings {
+  const current = loadSettings();
+
+  let nextUserKey = current.pushoverUserKey;
+  let nextAppToken = current.pushoverAppToken;
+
+  if (payload.clearPushoverCredentials) {
+    nextUserKey = '';
+    nextAppToken = '';
+  } else {
+    if (typeof payload.pushoverUserKeyInput === 'string') {
+      const candidate = payload.pushoverUserKeyInput.trim();
+      if (candidate && !candidate.includes('•')) {
+        nextUserKey = candidate.slice(0, 64);
+      }
+    }
+    if (typeof payload.pushoverAppTokenInput === 'string') {
+      const candidate = payload.pushoverAppTokenInput.trim();
+      if (candidate && !candidate.includes('•')) {
+        nextAppToken = candidate.slice(0, 64);
+      }
+    }
+  }
+
+  const next: StoredNotificationSettings = {
+    browserEnabled:
+      typeof payload.browserEnabled === 'boolean' ? payload.browserEnabled : current.browserEnabled,
+    soundEnabled:
+      typeof payload.soundEnabled === 'boolean' ? payload.soundEnabled : current.soundEnabled,
+    minMagnitude: Number.isFinite(Number(payload.minMagnitude))
+      ? Math.min(7.0, Math.max(1.5, Number(Number(payload.minMagnitude).toFixed(1))))
+      : current.minMagnitude,
+    swarmAlertsEnabled:
+      typeof payload.swarmAlertsEnabled === 'boolean'
+        ? payload.swarmAlertsEnabled
+        : current.swarmAlertsEnabled,
+    riskChangeAlertsEnabled:
+      typeof payload.riskChangeAlertsEnabled === 'boolean'
+        ? payload.riskChangeAlertsEnabled
+        : current.riskChangeAlertsEnabled,
+    pushoverEnabled:
+      typeof payload.pushoverEnabled === 'boolean'
+        ? payload.pushoverEnabled
+        : current.pushoverEnabled,
+    pushoverUserKey: nextUserKey,
+    pushoverAppToken: nextAppToken,
+    watchedProvinces: Array.isArray(payload.watchedProvinces)
+      ? payload.watchedProvinces
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+          .slice(0, 81)
+      : current.watchedProvinces,
+    regionWatches:
+      payload.regionWatches !== undefined
+        ? sanitizeRegionWatches(payload.regionWatches)
+        : current.regionWatches,
+    lastPushoverStatus: current.lastPushoverStatus,
+  };
+
+  persistSettings(next);
+  return getPublicNotificationSettings();
+}
+
+export async function sendPushoverMessage(params: {
+  title: string;
+  message: string;
+  priority?: -1 | 0 | 1;
+  sound?: string;
+  overrideUserKey?: string;
+  overrideAppToken?: string;
+}): Promise<{ ok: boolean; message: string }> {
+  const settings = loadSettings();
+  const resolved = resolvePushoverCredentials(settings);
+  const userKey =
+    params.overrideUserKey && !params.overrideUserKey.includes('•')
+      ? params.overrideUserKey.trim()
+      : resolved.userKey;
+  const appToken =
+    params.overrideAppToken && !params.overrideAppToken.includes('•')
+      ? params.overrideAppToken.trim()
+      : resolved.appToken;
+
+  if (!userKey || !appToken) {
+    const status = {
+      ok: false,
+      message: 'Pushover User Key veya API Token eksik.',
+      at: formatIstanbulTime(Date.now()),
+    };
+    settings.lastPushoverStatus = status;
+    persistSettings(settings);
+    return { ok: false, message: status.message };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const body = new URLSearchParams({
+      token: appToken,
+      user: userKey,
+      title: params.title.slice(0, 200),
+      message: params.message.slice(0, 1000),
+      priority: String(params.priority ?? 0),
+    });
+    if (params.sound) {
+      body.set('sound', params.sound);
+    }
+
+    const res = await fetch('https://api.pushover.net/1/messages.json', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: body.toString(),
+      signal: controller.signal,
+    });
+
+    const json = (await res.json().catch(() => ({}))) as {
+      status?: number;
+      errors?: string[];
+    };
+
+    if (res.ok && json.status === 1) {
+      const status = {
+        ok: true,
+        message: 'Pushover bildirimi başarıyla iletildi.',
+        at: formatIstanbulTime(Date.now()),
+      };
+      settings.lastPushoverStatus = status;
+      persistSettings(settings);
+      return { ok: true, message: status.message };
+    }
+
+    const errText = json.errors?.join(', ') || `HTTP ${res.status}`;
+    const status = {
+      ok: false,
+      message: `Pushover hatası: ${errText}`,
+      at: formatIstanbulTime(Date.now()),
+    };
+    settings.lastPushoverStatus = status;
+    persistSettings(settings);
+    return { ok: false, message: status.message };
+  } catch (err) {
+    const status = {
+      ok: false,
+      message: err instanceof Error ? `Bağlantı hatası: ${err.message}` : 'Pushover bağlantı hatası',
+      at: formatIstanbulTime(Date.now()),
+    };
+    settings.lastPushoverStatus = status;
+    persistSettings(settings);
+    return { ok: false, message: status.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function riskLevelRank(level: RiskLevel): number {
+  switch (level) {
+    case 'KRİTİK':
+      return 3;
+    case 'YÜKSEK':
+      return 2;
+    case 'ORTA':
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function computeZoneRisk(
+  catalogEvents: EarthquakeEvent[],
+  swarms: SwarmAlert[],
+  lat: number,
+  lon: number,
+  radiusKm: number,
+  windowDays: number,
+  nowMs: number,
+): {
+  score: number;
+  level: RiskLevel;
+  events24h: number;
+  maxMag30d: number;
+  staLtaRatio: number;
+  bValue: number;
+} {
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const thirtyDaysMs = 30 * oneDayMs;
+
+  const zoneEvents = catalogEvents.filter(
+    (e) => haversineKm(lat, lon, e.latitude, e.longitude) <= radiusKm,
+  );
+  const events24h = zoneEvents.filter((e) => nowMs - e.timestamp <= oneDayMs).length;
+  const events30dList = zoneEvents.filter((e) => nowMs - e.timestamp <= thirtyDaysMs);
+  const maxMag30d =
+    events30dList.length > 0 ? Math.max(...events30dList.map((e) => e.magnitude)) : 0;
+
+  const gr = estimateGutenbergRichter(zoneEvents);
+  const avgDailyBaseline = Math.max(0.4, zoneEvents.length / Math.max(7, windowDays));
+  const staLtaRatio = Number((events24h / avgDailyBaseline).toFixed(2));
+  const activeSwarm = swarms.some(
+    (sw) => haversineKm(lat, lon, sw.centerLat, sw.centerLon) <= radiusKm,
+  );
+
+  const bStressComponent = Math.max(0, Math.min(30, (1.15 - gr.bValue) * 65));
+  const rateComponent = Math.min(28, staLtaRatio * 10);
+  const energyComponent = Math.min(24, maxMag30d * 4.5);
+  const swarmBonus = activeSwarm ? 14 : 0;
+
+  const score = Number(
+    Math.min(98, Math.max(12, bStressComponent + rateComponent + energyComponent + swarmBonus)).toFixed(1),
+  );
+
+  let level: RiskLevel = 'DÜŞÜK';
+  if (score >= 72) level = 'KRİTİK';
+  else if (score >= 52) level = 'YÜKSEK';
+  else if (score >= 32) level = 'ORTA';
+
+  return {
+    score,
+    level,
+    events24h,
+    maxMag30d: Number(maxMag30d.toFixed(1)),
+    staLtaRatio,
+    bValue: gr.bValue,
+  };
+}
+
+export function getServerAlertHistory(): AppNotification[] {
+  return loadState().alertHistory;
+}
+
+export function markAllServerAlertsRead(): AppNotification[] {
+  const state = loadState();
+  state.alertHistory = state.alertHistory.map((item) => ({ ...item, read: true }));
+  persistState(state);
+  return state.alertHistory;
+}
+
+export async function evaluateAndDispatchNotifications(params: {
+  events: EarthquakeEvent[];
+  swarms: SwarmAlert[];
+  regionalForecasts: RegionalForecast[];
+  criticalSurgeHits: CriticalSurgeHitLog[];
+  windowDays: number;
+  nowMs: number;
+}): Promise<AppNotification[]> {
+  const { events, swarms, regionalForecasts, criticalSurgeHits, windowDays, nowMs } = params;
+  const settings = loadSettings();
+  const state = loadState();
+
+  const watches = settings.regionWatches;
+  const canSendPushover = settings.pushoverEnabled;
+
+  // Build current risk snapshots for watched cities (or core regional forecasts)
+  const riskTargets: Array<{
+    key: string;
+    name: string;
+    lat: number;
+    lon: number;
+    diameterKm: number;
+    notify: boolean;
+    metrics: {
+      score: number;
+      level: RiskLevel;
+      events24h: number;
+      maxMag30d: number;
+      staLtaRatio: number;
+      bValue: number;
+    };
+  }> = [];
+
+  if (watches.length > 0) {
+    for (const w of watches) {
+      const metrics = computeZoneRisk(
+        events,
+        swarms,
+        w.latitude,
+        w.longitude,
+        w.diameterKm / 2,
+        windowDays,
+        nowMs,
+      );
+      riskTargets.push({
+        key: `watch_${w.id}`,
+        name: `${w.cityName} (${w.diameterKm} km)`,
+        lat: w.latitude,
+        lon: w.longitude,
+        diameterKm: w.diameterKm,
+        notify: settings.riskChangeAlertsEnabled && w.notifyOnRiskChange,
+        metrics,
+      });
+    }
+  } else {
+    for (const reg of regionalForecasts) {
+      riskTargets.push({
+        key: `reg_${reg.regionId}`,
+        name: `${reg.name} (${Math.round(reg.radiusKm * 2)} km)`,
+        lat: reg.centerLat,
+        lon: reg.centerLon,
+        diameterKm: Math.round(reg.radiusKm * 2),
+        notify: settings.riskChangeAlertsEnabled,
+        metrics: {
+          score: reg.riskScore,
+          level: reg.riskLevel,
+          events24h: reg.events24h,
+          maxMag30d: reg.maxMag30d,
+          staLtaRatio: reg.staLtaRatio,
+          bValue: reg.bValue,
+        },
+      });
+    }
+  }
+
+  // First boot initialization: record baselines without spamming old events
+  if (!state.initialized) {
+    state.notifiedEventIds = events.slice(0, 500).map((e) => e.id);
+    state.notifiedSwarmKeys = swarms.map((s) => `${s.id}_${s.severity}`);
+    state.notifiedHitIds = criticalSurgeHits.map((h) => h.hitId);
+    for (const target of riskTargets) {
+      state.regionRiskSnapshots[target.key] = {
+        score: target.metrics.score,
+        level: target.metrics.level,
+        updatedAtMs: nowMs,
+        name: target.name,
+      };
+    }
+    state.initialized = true;
+    persistState(state);
+    return state.alertHistory;
+  }
+
+  let stateDirty = false;
+  const knownEventSet = new Set(state.notifiedEventIds);
+  const knownSwarmSet = new Set(state.notifiedSwarmKeys);
+  const knownHitSet = new Set(state.notifiedHitIds);
+
+  const pushQueue: Array<{ notif: AppNotification; priority: -1 | 0 | 1; sound?: string }> = [];
+
+  // 1. Risk Increase / Decrease detection
+  for (const target of riskTargets) {
+    const prev = state.regionRiskSnapshots[target.key];
+    const curr = target.metrics;
+
+    if (!prev) {
+      state.regionRiskSnapshots[target.key] = {
+        score: curr.score,
+        level: curr.level,
+        updatedAtMs: nowMs,
+        name: target.name,
+      };
+      stateDirty = true;
+      continue;
+    }
+
+    const prevRank = riskLevelRank(prev.level);
+    const currRank = riskLevelRank(curr.level);
+    const scoreDiff = curr.score - prev.score;
+
+    const leveledUp = currRank > prevRank && scoreDiff >= 4;
+    const sharpJump = currRank === prevRank && scoreDiff >= 14 && curr.score >= 48;
+    const leveledDown = currRank < prevRank && scoreDiff <= -5;
+    const sharpDrop = currRank === prevRank && scoreDiff <= -15 && prev.score >= 48;
+
+    if (target.notify && (leveledUp || sharpJump)) {
+      const notif: AppNotification = {
+        id: `risk_up_${target.key}_${nowMs}`,
+        type: 'RISK_INCREASE',
+        severity: curr.level === 'KRİTİK' ? 'KRİTİK' : 'YÜKSEK',
+        title: `▲ Risk Arttı: ${target.name}`,
+        message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine yükseldi. Son 24s: ${curr.events24h} deprem, hız ${curr.staLtaRatio.toFixed(1)}x, maks M ${curr.maxMag30d.toFixed(1)}.`,
+        timestamp: nowMs,
+        read: false,
+        latitude: target.lat,
+        longitude: target.lon,
+        province: target.name,
+      };
+      pushQueue.push({ notif, priority: 1, sound: 'siren' });
+      state.regionRiskSnapshots[target.key] = {
+        score: curr.score,
+        level: curr.level,
+        updatedAtMs: nowMs,
+        name: target.name,
+      };
+      stateDirty = true;
+    } else if (target.notify && (leveledDown || sharpDrop)) {
+      const notif: AppNotification = {
+        id: `risk_dn_${target.key}_${nowMs}`,
+        type: 'RISK_DECREASE',
+        severity: 'ORTA',
+        title: `▼ Risk Azaldı: ${target.name}`,
+        message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine geriledi. Son 24s hız: ${curr.staLtaRatio.toFixed(1)}x.`,
+        timestamp: nowMs,
+        read: false,
+        latitude: target.lat,
+        longitude: target.lon,
+        province: target.name,
+      };
+      pushQueue.push({ notif, priority: 0, sound: 'pushover' });
+      state.regionRiskSnapshots[target.key] = {
+        score: curr.score,
+        level: curr.level,
+        updatedAtMs: nowMs,
+        name: target.name,
+      };
+      stateDirty = true;
+    } else if (Math.abs(scoreDiff) >= 1) {
+      // Keep snapshot quietly updated on minor drift without altering baseline threshold until change
+      if (currRank === prevRank && Math.abs(scoreDiff) < 3) {
+        // Keep anchor stable to allow detecting gradual cumulative drift
+      } else if (!target.notify) {
+        state.regionRiskSnapshots[target.key] = {
+          score: curr.score,
+          level: curr.level,
+          updatedAtMs: nowMs,
+          name: target.name,
+        };
+        stateDirty = true;
+      }
+    }
+  }
+
+  // 2. New Earthquakes matching City+Diameter watches (or global fallback)
+  const freshEvents = events.filter(
+    (ev) => !knownEventSet.has(ev.id) && nowMs - ev.timestamp <= 3 * 60 * 60 * 1000,
+  );
+  for (const ev of freshEvents) {
+    knownEventSet.add(ev.id);
+    stateDirty = true;
+
+    let matchedRuleName: string | null = null;
+    if (watches.length > 0) {
+      const matchingWatch = watches.find(
+        (w) =>
+          ev.magnitude >= w.minMagnitude &&
+          haversineKm(w.latitude, w.longitude, ev.latitude, ev.longitude) <= w.diameterKm / 2,
+      );
+      if (matchingWatch) {
+        matchedRuleName = `${matchingWatch.cityName} (${matchingWatch.diameterKm} km)`;
+      }
+    } else {
+      const matchesProvince =
+        settings.watchedProvinces.length === 0 ||
+        settings.watchedProvinces.some((p) =>
+          ev.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
+        );
+      if (ev.magnitude >= settings.minMagnitude && matchesProvince) {
+        matchedRuleName = ev.province;
+      }
+    }
+
+    if (matchedRuleName) {
+      const sev: AlertSeverity =
+        ev.magnitude >= 4.5 ? 'KRİTİK' : ev.magnitude >= 3.5 ? 'YÜKSEK' : 'ORTA';
+      const notif: AppNotification = {
+        id: `srv_ev_${ev.id}`,
+        type: 'EARTHQUAKE',
+        severity: sev,
+        title: `Deprem Uyarısı: M ${ev.magnitude.toFixed(1)} · ${matchedRuleName}`,
+        message: `${ev.location} · Derinlik ${ev.depthKm.toFixed(1)} km · ${ev.localTimeStr} TRT`,
+        timestamp: nowMs,
+        read: false,
+        latitude: ev.latitude,
+        longitude: ev.longitude,
+        magnitude: ev.magnitude,
+        province: ev.province,
+      };
+      pushQueue.push({
+        notif,
+        priority: ev.magnitude >= 4.5 ? 1 : 0,
+        sound: ev.magnitude >= 4.5 ? 'siren' : 'pushover',
+      });
+    }
+  }
+
+  // Track older events too so knownEventSet stays complete
+  for (const ev of events) {
+    if (!knownEventSet.has(ev.id)) {
+      knownEventSet.add(ev.id);
+      stateDirty = true;
+    }
+  }
+
+  // 3. New Seismic Swarm Spikes
+  if (settings.swarmAlertsEnabled) {
+    for (const sw of swarms) {
+      const swKey = `${sw.id}_${sw.severity}`;
+      if (knownSwarmSet.has(swKey)) continue;
+      knownSwarmSet.add(swKey);
+      stateDirty = true;
+
+      let matched = false;
+      if (watches.length > 0) {
+        matched = watches.some(
+          (w) =>
+            haversineKm(w.latitude, w.longitude, sw.centerLat, sw.centerLon) <=
+            w.diameterKm / 2 + sw.radiusKm * 0.4,
+        );
+      } else {
+        matched =
+          settings.watchedProvinces.length === 0 ||
+          settings.watchedProvinces.some((p) =>
+            sw.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
+          );
+      }
+
+      if (matched) {
+        const notif: AppNotification = {
+          id: `srv_sw_${swKey}_${nowMs}`,
+          type: 'SWARM',
+          severity: sw.severity,
+          title: `Aktivite Artışı (${sw.severity}): ${sw.regionName}`,
+          message: sw.summary,
+          timestamp: nowMs,
+          read: false,
+          latitude: sw.centerLat,
+          longitude: sw.centerLon,
+          province: sw.province,
+        };
+        pushQueue.push({
+          notif,
+          priority: sw.severity === 'KRİTİK' ? 1 : 0,
+          sound: sw.severity === 'KRİTİK' ? 'siren' : 'pushover',
+        });
+      }
+    }
+  }
+
+  // 4. Critical Surge -> M >= 4.0 Follow-Up Verification Hit
+  for (const hit of criticalSurgeHits) {
+    if (knownHitSet.has(hit.hitId)) continue;
+    knownHitSet.add(hit.hitId);
+    stateDirty = true;
+
+    if (hit.sourceMode === 'CANLI') {
+      const notif: AppNotification = {
+        id: `srv_hit_${hit.hitId}`,
+        type: 'SURGE_HIT',
+        severity: 'KRİTİK',
+        title: `Kritik Artış Sonrası M ${hit.eventMagnitude.toFixed(1)} · ${hit.regionName}`,
+        message: `${hit.surgeDetectedAtStr} tarihli kritik artış sonrası +${hit.elapsedHours.toFixed(1)} saatte ${hit.eventLocation} konumunda M ${hit.eventMagnitude.toFixed(1)} deprem kaydedildi.`,
+        timestamp: nowMs,
+        read: false,
+        latitude: hit.eventLatitude,
+        longitude: hit.eventLongitude,
+        magnitude: hit.eventMagnitude,
+        province: hit.province,
+      };
+      pushQueue.push({ notif, priority: 1, sound: 'siren' });
+    }
+  }
+
+  // Dispatch queued Pushover alerts sequentially & store in persistent alertHistory
+  for (const item of pushQueue.slice(0, 6)) {
+    if (canSendPushover) {
+      const res = await sendPushoverMessage({
+        title: item.notif.title,
+        message: item.notif.message,
+        priority: item.priority,
+        sound: item.sound,
+      });
+      item.notif.pushoverSent = res.ok;
+    }
+    state.alertHistory.unshift(item.notif);
+    stateDirty = true;
+  }
+
+  if (stateDirty) {
+    state.notifiedEventIds = Array.from(knownEventSet).slice(-650);
+    state.notifiedSwarmKeys = Array.from(knownSwarmSet).slice(-120);
+    state.notifiedHitIds = Array.from(knownHitSet).slice(-120);
+    state.alertHistory = state.alertHistory.slice(0, 60);
+    persistState(state);
+  }
+
+  return state.alertHistory;
+}

@@ -17,6 +17,7 @@ import type {
   EarthquakeEvent,
   ForecastResponse,
   NotificationSettings,
+  NotificationSettingsSavePayload,
   RegionalForecast,
   SwarmAlert,
 } from './types/seismic';
@@ -30,10 +31,26 @@ const DEFAULT_SETTINGS: NotificationSettings = {
   soundEnabled: true,
   minMagnitude: 3.5,
   swarmAlertsEnabled: true,
+  riskChangeAlertsEnabled: true,
+  pushoverEnabled: false,
   watchedProvinces: [],
+  regionWatches: [],
 };
 
 const SETTINGS_STORAGE_KEY = 'sismikgoz_notification_settings_v1';
+
+function calcDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('map');
@@ -76,8 +93,15 @@ export default function App() {
     return DEFAULT_SETTINGS;
   });
 
+  const [pushoverTesting, setPushoverTesting] = useState(false);
+  const [pushoverFeedback, setPushoverFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const seenSwarmKeysRef = useRef<Set<string>>(new Set());
+  const seenServerNotifIdsRef = useRef<Set<string>>(new Set());
   const initialLoadDoneRef = useRef<boolean>(false);
   const requestSeqRef = useRef<number>(0);
 
@@ -91,14 +115,103 @@ export default function App() {
     }
   }, [isDark]);
 
-  const updateSettings = (next: NotificationSettings) => {
-    setSettings(next);
+  const cachePublicSettingsLocally = (next: NotificationSettings) => {
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
     } catch {
       // Ignore storage errors
     }
   };
+
+  const saveSettingsToServer = useCallback(async (payload: NotificationSettingsSavePayload) => {
+    // Optimistically update non-secret UI fields
+    const {
+      pushoverUserKeyInput: _u,
+      pushoverAppTokenInput: _t,
+      clearPushoverCredentials: _c,
+      ...publicFields
+    } = payload;
+    setSettings(publicFields);
+    cachePublicSettingsLocally(publicFields);
+
+    try {
+      const res = await fetch('/api/notifications/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const body = (await res.json()) as { settings?: NotificationSettings };
+        if (body.settings) {
+          setSettings(body.settings);
+          cachePublicSettingsLocally(body.settings);
+        }
+      }
+    } catch {
+      // Retain local optimistic settings if network hiccups
+    }
+  }, []);
+
+  // Hydrate persistent settings & alert inbox from server on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/notifications/settings');
+        if (!res.ok) return;
+        const body = (await res.json()) as {
+          settings?: NotificationSettings;
+          notifications?: AppNotification[];
+        };
+        if (cancelled) return;
+
+        if (body.notifications) {
+          for (const n of body.notifications) {
+            seenServerNotifIdsRef.current.add(n.id);
+          }
+          setNotifications(body.notifications);
+        }
+
+        if (body.settings) {
+          const srv = body.settings;
+          const serverIsFreshDefault =
+            srv.regionWatches.length === 0 &&
+            srv.watchedProvinces.length === 0 &&
+            !srv.hasPushoverUserKey &&
+            !srv.pushoverEnabled &&
+            srv.minMagnitude === DEFAULT_SETTINGS.minMagnitude;
+
+          let localCandidate: Partial<NotificationSettings> | null = null;
+          try {
+            const rawLocal = localStorage.getItem(SETTINGS_STORAGE_KEY);
+            if (rawLocal) localCandidate = JSON.parse(rawLocal) as Partial<NotificationSettings>;
+          } catch {
+            localCandidate = null;
+          }
+
+          if (
+            serverIsFreshDefault &&
+            localCandidate &&
+            ((localCandidate.regionWatches?.length ?? 0) > 0 ||
+              (localCandidate.watchedProvinces?.length ?? 0) > 0 ||
+              (localCandidate.minMagnitude !== undefined &&
+                localCandidate.minMagnitude !== DEFAULT_SETTINGS.minMagnitude))
+          ) {
+            await saveSettingsToServer({ ...DEFAULT_SETTINGS, ...localCandidate });
+          } else {
+            setSettings(srv);
+            cachePublicSettingsLocally(srv);
+          }
+        }
+      } catch {
+        // Offline / retry later
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [saveSettingsToServer]);
 
   const dispatchNotification = useCallback(
     (notif: AppNotification) => {
@@ -149,6 +262,28 @@ export default function App() {
         );
         setError(null);
 
+        // Sync persistent server-side notifications (risk increases/decreases, 24/7 watches)
+        if (payload.recentNotifications && payload.recentNotifications.length > 0) {
+          const freshServerAlerts: AppNotification[] = [];
+          for (const srvNotif of payload.recentNotifications) {
+            if (!seenServerNotifIdsRef.current.has(srvNotif.id)) {
+              seenServerNotifIdsRef.current.add(srvNotif.id);
+              freshServerAlerts.push(srvNotif);
+              if (srvNotif.type === 'EARTHQUAKE' && srvNotif.id.startsWith('srv_ev_')) {
+                seenEventIdsRef.current.add(srvNotif.id.replace('srv_ev_', ''));
+              }
+            }
+          }
+
+          if (initialLoadDoneRef.current && freshServerAlerts.length > 0) {
+            for (const item of freshServerAlerts.slice(0, 3)) {
+              dispatchNotification(item);
+            }
+          } else if (freshServerAlerts.length > 0) {
+            setNotifications(payload.recentNotifications);
+          }
+        }
+
         // Select newest event on initial load if none selected
         if (!initialLoadDoneRef.current) {
           for (const ev of payload.events) seenEventIdsRef.current.add(ev.id);
@@ -160,23 +295,40 @@ export default function App() {
           }
           initialLoadDoneRef.current = true;
         } else {
-          // Check for brand-new earthquakes meeting user threshold
+          // Check for brand-new earthquakes meeting user rules (city+diameter OR general threshold)
           const newEvents = payload.events.filter((ev) => !seenEventIdsRef.current.has(ev.id));
           for (const ev of newEvents) {
             seenEventIdsRef.current.add(ev.id);
-            const matchesProvince =
-              settings.watchedProvinces.length === 0 ||
-              settings.watchedProvinces.some((p) =>
-                ev.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
-              );
+            let matchedLabel: string | null = null;
 
-            if (ev.magnitude >= settings.minMagnitude && matchesProvince) {
+            if (settings.regionWatches.length > 0) {
+              const matchingRule = settings.regionWatches.find(
+                (rule) =>
+                  ev.magnitude >= rule.minMagnitude &&
+                  calcDistanceKm(rule.latitude, rule.longitude, ev.latitude, ev.longitude) <=
+                    rule.diameterKm / 2,
+              );
+              if (matchingRule) {
+                matchedLabel = `${matchingRule.cityName} (${matchingRule.diameterKm} km)`;
+              }
+            } else {
+              const matchesProvince =
+                settings.watchedProvinces.length === 0 ||
+                settings.watchedProvinces.some((p) =>
+                  ev.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
+                );
+              if (ev.magnitude >= settings.minMagnitude && matchesProvince) {
+                matchedLabel = ev.province;
+              }
+            }
+
+            if (matchedLabel) {
               dispatchNotification({
                 id: `notif_ev_${ev.id}`,
                 type: 'EARTHQUAKE',
                 severity:
                   ev.magnitude >= 4.5 ? 'KRİTİK' : ev.magnitude >= 3.5 ? 'YÜKSEK' : 'ORTA',
-                title: `Yeni Deprem: M ${ev.magnitude.toFixed(1)} · ${ev.province}`,
+                title: `Yeni Deprem: M ${ev.magnitude.toFixed(1)} · ${matchedLabel}`,
                 message: `${ev.location} · Derinlik ${ev.depthKm.toFixed(1)} km · ${ev.localTimeStr}`,
                 timestamp: Date.now(),
                 read: false,
@@ -194,12 +346,22 @@ export default function App() {
               const key = `${sw.province}_${sw.severity}`;
               if (!seenSwarmKeysRef.current.has(key)) {
                 seenSwarmKeysRef.current.add(key);
-                const matchesProvince =
-                  settings.watchedProvinces.length === 0 ||
-                  settings.watchedProvinces.some((p) =>
-                    sw.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
+                let matches = false;
+                if (settings.regionWatches.length > 0) {
+                  matches = settings.regionWatches.some(
+                    (rule) =>
+                      calcDistanceKm(rule.latitude, rule.longitude, sw.centerLat, sw.centerLon) <=
+                      rule.diameterKm / 2 + sw.radiusKm * 0.4,
                   );
-                if (matchesProvince) {
+                } else {
+                  matches =
+                    settings.watchedProvinces.length === 0 ||
+                    settings.watchedProvinces.some((p) =>
+                      sw.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
+                    );
+                }
+
+                if (matches) {
                   dispatchNotification({
                     id: `notif_sw_${sw.id}_${Date.now()}`,
                     type: 'SWARM',
@@ -234,6 +396,7 @@ export default function App() {
       settings.minMagnitude,
       settings.swarmAlertsEnabled,
       settings.watchedProvinces,
+      settings.regionWatches,
       dispatchNotification,
     ],
   );
@@ -261,7 +424,51 @@ export default function App() {
     const perm = await window.Notification.requestPermission();
     setPermissionStatus(perm);
     if (perm === 'granted') {
-      updateSettings({ ...settings, browserEnabled: true });
+      void saveSettingsToServer({ ...settings, browserEnabled: true });
+    }
+  };
+
+  const handleTestPushover = async (overrideUserKey?: string, overrideAppToken?: string) => {
+    setPushoverTesting(true);
+    setPushoverFeedback(null);
+    try {
+      const res = await fetch('/api/notifications/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pushoverUserKeyInput: overrideUserKey,
+          pushoverAppTokenInput: overrideAppToken,
+        }),
+      });
+      const body = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        settings?: NotificationSettings;
+      };
+      setPushoverFeedback({
+        ok: Boolean(body.ok),
+        message: body.message || (res.ok ? 'Pushover testi başarılı.' : 'Pushover testi başarısız.'),
+      });
+      if (body.settings) {
+        setSettings(body.settings);
+        cachePublicSettingsLocally(body.settings);
+      }
+    } catch {
+      setPushoverFeedback({
+        ok: false,
+        message: 'Pushover test isteği sunucuya ulaşamadı.',
+      });
+    } finally {
+      setPushoverTesting(false);
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    try {
+      await fetch('/api/notifications/read', { method: 'POST' });
+    } catch {
+      // Ignore network errors
     }
   };
 
@@ -312,7 +519,7 @@ export default function App() {
   };
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const appVersion = data?.appVersion || '1.0.0';
+  const appVersion = data?.appVersion || '1.1.0';
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#080B12] text-slate-900 dark:text-slate-100 flex flex-col">
@@ -610,6 +817,7 @@ export default function App() {
                 events={data.events}
                 swarms={data.swarms}
                 riskGrid={data.riskGrid}
+                regionWatches={settings.regionWatches}
                 selectedEvent={selectedEvent}
                 selectedSwarm={selectedSwarm}
                 focusedRegion={focusedRegion}
@@ -848,14 +1056,16 @@ export default function App() {
         isOpen={isNotifModalOpen}
         onClose={() => setIsNotifModalOpen(false)}
         settings={settings}
-        onUpdateSettings={updateSettings}
+        onSaveSettings={saveSettingsToServer}
         permissionStatus={permissionStatus}
         onRequestPermission={handleRequestPermission}
         onSendTestAlert={handleSendTestAlert}
+        onTestPushover={handleTestPushover}
+        pushoverTesting={pushoverTesting}
+        pushoverFeedback={pushoverFeedback}
         notifications={notifications}
-        onMarkAllRead={() =>
-          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
-        }
+        onMarkAllRead={handleMarkAllRead}
+        onFocusPoint={(lat, lon, zoom) => focusMapAt(lat, lon, zoom)}
       />
 
       {/* Live Toast Alert */}

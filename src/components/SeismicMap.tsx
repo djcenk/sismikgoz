@@ -5,6 +5,7 @@ import { TURKEY_FAULT_SEGMENTS } from '../data/turkeyFaults';
 import type {
   EarthquakeEvent,
   RegionalForecast,
+  RegionWatchRule,
   RiskGridCell,
   SwarmAlert,
 } from '../types/seismic';
@@ -13,6 +14,7 @@ interface SeismicMapProps {
   events: EarthquakeEvent[];
   swarms: SwarmAlert[];
   riskGrid: RiskGridCell[];
+  regionWatches?: RegionWatchRule[];
   selectedEvent: EarthquakeEvent | null;
   selectedSwarm: SwarmAlert | null;
   focusedRegion: RegionalForecast | null;
@@ -151,6 +153,7 @@ export default function SeismicMap({
   events,
   swarms,
   riskGrid,
+  regionWatches = [],
   selectedEvent,
   selectedSwarm,
   focusedRegion,
@@ -166,6 +169,7 @@ export default function SeismicMap({
   const riskLayerRef = useRef<RiskHeatmapCanvasLayer | null>(null);
   const faultLayerRef = useRef<L.LayerGroup | null>(null);
   const swarmLayerRef = useRef<L.LayerGroup | null>(null);
+  const watchLayerRef = useRef<L.LayerGroup | null>(null);
   const eventLayerRef = useRef<L.LayerGroup | null>(null);
   const focusLayerRef = useRef<L.LayerGroup | null>(null);
 
@@ -215,6 +219,7 @@ export default function SeismicMap({
     const riskLayer = new RiskHeatmapCanvasLayer(riskGrid).addTo(map);
     const faultLayer = L.layerGroup().addTo(map);
     const swarmLayer = L.layerGroup().addTo(map);
+    const watchLayer = L.layerGroup().addTo(map);
     const eventLayer = L.layerGroup().addTo(map);
     const focusLayer = L.layerGroup().addTo(map);
 
@@ -231,6 +236,7 @@ export default function SeismicMap({
     riskLayerRef.current = riskLayer;
     faultLayerRef.current = faultLayer;
     swarmLayerRef.current = swarmLayer;
+    watchLayerRef.current = watchLayer;
     eventLayerRef.current = eventLayer;
     focusLayerRef.current = focusLayer;
 
@@ -426,6 +432,38 @@ export default function SeismicMap({
 
     ring.addTo(focusLayer);
   }, [focusedRegion]);
+
+  // Render watched city + diameter circles configured in notifications
+  useEffect(() => {
+    const watchLayer = watchLayerRef.current;
+    if (!watchLayer) return;
+    watchLayer.clearLayers();
+
+    for (const rule of regionWatches) {
+      const circle = L.circle([rule.latitude, rule.longitude], {
+        radius: (rule.diameterKm / 2) * 1000,
+        color: '#10B981',
+        weight: 1.6,
+        dashArray: '4 4',
+        fillColor: '#10B981',
+        fillOpacity: 0.05,
+      });
+
+      const riskInfo =
+        rule.lastRiskLevel && rule.lastRiskScore !== undefined
+          ? ` · Risk: ${escapeHtml(rule.lastRiskLevel)} (${rule.lastRiskScore.toFixed(0)}/100)`
+          : '';
+
+      circle.bindTooltip(
+        `<div style="font-family: 'Plus Jakarta Sans', sans-serif; font-size: 12px;">
+          <div style="font-weight: 600;">İzlenen Bölge: ${escapeHtml(rule.cityName)} (${rule.diameterKm} km çap)</div>
+          <div style="font-family: 'IBM Plex Mono', monospace; font-size: 11px;">Eşik: M ≥ ${rule.minMagnitude.toFixed(1)}${riskInfo}</div>
+        </div>`,
+      );
+
+      circle.addTo(watchLayer);
+    }
+  }, [regionWatches]);
 
   // Smooth fly-to when user focuses a region, swarm, or event
   useEffect(() => {

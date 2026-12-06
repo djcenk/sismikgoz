@@ -4,24 +4,26 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { APP_BASE_PATH } from './basePath.ts';
-import { buildForecastSnapshot } from './server/forecastEngine.ts';
+import { buildForecastSnapshot, mergeFullCatalog } from './server/forecastEngine.ts';
 import {
-  addWatchedRegion,
-  getRegionAlertSettings,
-  removeWatchedRegion,
-  savePushoverKeys,
-} from './server/regionAlerts.ts';
+  evaluateAndDispatchNotifications,
+  getPublicNotificationSettings,
+  getServerAlertHistory,
+  markAllServerAlertsRead,
+  saveNotificationSettings,
+  sendPushoverMessage,
+} from './server/notificationService.ts';
 import {
   getHistoricalAfadCatalog,
   getLiveSources,
   mergeKandilliAndAfad,
 } from './server/seismicService.ts';
+import type { NotificationSettingsSavePayload } from './src/types/seismic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-let APP_VERSION = '1.0.0';
+let APP_VERSION = '1.1.0';
 try {
   const pkgRaw = fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgRaw) as { version?: string };
@@ -35,15 +37,16 @@ const PORT = Number(process.env.PORT) || 3000;
 let isBackgroundMonitorRunning = false;
 let lastBackgroundSyncIso: string | null = null;
 
-async function runOverviewCycle(windowDays = 30, diameterKm = 150) {
+async function runOverviewCycle(windowDays = 30, diameterKm = 150, evaluateAlerts = false) {
   const [live, historicalCatalog] = await Promise.all([
     getLiveSources(),
     getHistoricalAfadCatalog(windowDays),
   ]);
 
   const { merged, matchedCount } = mergeKandilliAndAfad(live.kandilli, live.afadRecent);
+  const fullCatalog = mergeFullCatalog(merged, historicalCatalog, Date.now());
 
-  return buildForecastSnapshot({
+  const snapshot = buildForecastSnapshot({
     mergedRecent: merged,
     historicalCatalog,
     kandilliCount: live.kandilli.length,
@@ -55,13 +58,30 @@ async function runOverviewCycle(windowDays = 30, diameterKm = 150) {
     windowDays,
     diameterKm,
   });
+
+  const recentNotifications =
+    evaluateAlerts || windowDays === 30
+      ? await evaluateAndDispatchNotifications({
+          events: fullCatalog,
+          swarms: snapshot.swarms,
+          regionalForecasts: snapshot.regionalForecasts,
+          criticalSurgeHits: snapshot.criticalSurgeHits,
+          windowDays,
+          nowMs: Date.now(),
+        })
+      : getServerAlertHistory();
+
+  return {
+    ...snapshot,
+    recentNotifications,
+  };
 }
 
 async function runBackgroundMonitorCycle() {
   if (isBackgroundMonitorRunning) return;
   isBackgroundMonitorRunning = true;
   try {
-    await runOverviewCycle(30, 150);
+    await runOverviewCycle(30, 150, true);
     lastBackgroundSyncIso = new Date().toISOString();
   } catch (err) {
     console.warn('Arka plan sismik izleme döngüsü hatası:', err);
@@ -70,44 +90,9 @@ async function runBackgroundMonitorCycle() {
   }
 }
 
-app.use(express.json());
+app.use(express.json({ limit: '256kb' }));
 
-const api = express.Router();
-
-api.get('/api/region-alerts', (_req, res) => {
-  res.json(getRegionAlertSettings());
-});
-
-api.put('/api/region-alerts/pushover', (req, res) => {
-  const appToken = typeof req.body?.appToken === 'string' ? req.body.appToken : '';
-  const userKey = typeof req.body?.userKey === 'string' ? req.body.userKey : '';
-  savePushoverKeys(appToken, userKey);
-  res.json(getRegionAlertSettings());
-});
-
-api.post('/api/region-alerts', (req, res) => {
-  try {
-    const city = typeof req.body?.city === 'string' ? req.body.city : '';
-    const radiusKm = Number(req.body?.radiusKm);
-    addWatchedRegion(city, radiusKm);
-    res.status(201).json(getRegionAlertSettings());
-  } catch (err) {
-    const status = (err as { status?: number }).status ?? 400;
-    const message = err instanceof Error ? err.message : 'Bölge kaydedilemedi.';
-    res.status(status).json({ error: message });
-  }
-});
-
-api.delete('/api/region-alerts/:id', (req, res) => {
-  const removed = removeWatchedRegion(req.params.id);
-  if (!removed) {
-    res.status(404).json({ error: 'Bölge bulunamadı.' });
-    return;
-  }
-  res.json(getRegionAlertSettings());
-});
-
-api.get('/api/health', (_req, res) => {
+app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     version: APP_VERSION,
@@ -116,7 +101,53 @@ api.get('/api/health', (_req, res) => {
   });
 });
 
-api.get('/api/seismic/overview', async (req, res) => {
+app.get('/api/notifications/settings', (_req, res) => {
+  res.json({
+    settings: getPublicNotificationSettings(),
+    notifications: getServerAlertHistory(),
+  });
+});
+
+app.post('/api/notifications/settings', (req, res) => {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    res.status(400).json({ error: 'Geçersiz bildirim ayar verisi.' });
+    return;
+  }
+  const saved = saveNotificationSettings(req.body as Partial<NotificationSettingsSavePayload>);
+  res.json({ ok: true, settings: saved });
+});
+
+app.post('/api/notifications/test', async (req, res) => {
+  const body =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as { pushoverUserKeyInput?: string; pushoverAppTokenInput?: string })
+      : {};
+
+  const result = await sendPushoverMessage({
+    title: `SismikGöz v${APP_VERSION} Test Bildirimi`,
+    message:
+      'Bölgesel risk artışı/azalışı ve deprem eşik bildirim kanalı başarıyla doğrulandı.',
+    priority: 0,
+    sound: 'pushover',
+    overrideUserKey:
+      typeof body.pushoverUserKeyInput === 'string' ? body.pushoverUserKeyInput : undefined,
+    overrideAppToken:
+      typeof body.pushoverAppTokenInput === 'string' ? body.pushoverAppTokenInput : undefined,
+  });
+
+  res.status(result.ok ? 200 : 400).json({
+    ok: result.ok,
+    message: result.message,
+    settings: getPublicNotificationSettings(),
+  });
+});
+
+app.post('/api/notifications/read', (_req, res) => {
+  const notifications = markAllServerAlertsRead();
+  res.json({ ok: true, notifications });
+});
+
+app.get('/api/seismic/overview', async (req, res) => {
   try {
     const rawDays = Number(req.query.days);
     const windowDays = Number.isFinite(rawDays)
@@ -128,7 +159,7 @@ api.get('/api/seismic/overview', async (req, res) => {
       ? Math.min(300, Math.max(50, Math.round(rawDiameter)))
       : 150;
 
-    const snapshot = await runOverviewCycle(windowDays, diameterKm);
+    const snapshot = await runOverviewCycle(windowDays, diameterKm, false);
 
     res.json({
       appVersion: APP_VERSION,
@@ -141,9 +172,6 @@ api.get('/api/seismic/overview', async (req, res) => {
     });
   }
 });
-
-app.use(api);
-app.use(APP_BASE_PATH, api);
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
@@ -164,14 +192,10 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    const sendIndex = (_req: express.Request, res: express.Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    };
-    app.use(APP_BASE_PATH, express.static(distDir));
     app.use(express.static(distDir));
-    app.get(APP_BASE_PATH, sendIndex);
-    app.get(`${APP_BASE_PATH}/*`, sendIndex);
-    app.get('*', sendIndex);
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
