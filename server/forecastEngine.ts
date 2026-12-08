@@ -882,3 +882,61 @@ export function buildForecastSnapshot(params: {
     criticalSurgeHits,
   };
 }
+
+export function assessCircleRisk(
+  events: EarthquakeEvent[],
+  swarms: SwarmAlert[],
+  lat: number,
+  lon: number,
+  radiusKm: number,
+  windowDays: number,
+  nowMs: number,
+): {
+  riskScore: number;
+  riskLevel: RiskLevel;
+  trigger: EarthquakeEvent | null;
+} {
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const thirtyDaysMs = 30 * oneDayMs;
+
+  const zoneEvents = events.filter(
+    (e) => haversineKm(lat, lon, e.latitude, e.longitude) <= radiusKm,
+  );
+  const events24h = zoneEvents.filter((e) => nowMs - e.timestamp <= oneDayMs);
+  const events30d = zoneEvents.filter((e) => nowMs - e.timestamp <= thirtyDaysMs);
+  const maxMag30d =
+    events30d.length > 0 ? Math.max(...events30d.map((e) => e.magnitude)) : 0;
+
+  const gr = estimateGutenbergRichter(zoneEvents);
+  const avgDailyBaseline = Math.max(0.4, zoneEvents.length / Math.max(7, windowDays));
+  const staLtaRatio = events24h.length / avgDailyBaseline;
+  const activeSwarm = swarms.some(
+    (sw) => haversineKm(lat, lon, sw.centerLat, sw.centerLon) <= radiusKm,
+  );
+
+  const bStressComponent = Math.max(0, Math.min(30, (1.15 - gr.bValue) * 65));
+  const rateComponent = Math.min(28, staLtaRatio * 10);
+  const energyComponent = Math.min(24, maxMag30d * 4.5);
+  const swarmBonus = activeSwarm ? 14 : 0;
+
+  const riskScore = Number(
+    Math.min(
+      98,
+      Math.max(12, bStressComponent + rateComponent + energyComponent + swarmBonus),
+    ).toFixed(1),
+  );
+
+  let riskLevel: RiskLevel = 'DÜŞÜK';
+  if (riskScore >= 72) riskLevel = 'KRİTİK';
+  else if (riskScore >= 52) riskLevel = 'YÜKSEK';
+  else if (riskScore >= 32) riskLevel = 'ORTA';
+
+  const trigger =
+    events24h.length > 0
+      ? [...events24h].sort((a, b) => b.magnitude - a.magnitude || b.timestamp - a.timestamp)[0]
+      : events30d.length > 0
+        ? [...events30d].sort((a, b) => b.magnitude - a.magnitude || b.timestamp - a.timestamp)[0]
+        : null;
+
+  return { riskScore, riskLevel, trigger };
+}

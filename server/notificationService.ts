@@ -95,9 +95,19 @@ interface RegionRiskSnapshot {
   name: string;
 }
 
+interface NotifiedEventFingerprint {
+  id: string;
+  altIds: string[];
+  timestamp: number;
+  lat: number;
+  lon: number;
+  mag: number;
+}
+
 interface StoredNotificationState {
   initialized: boolean;
   notifiedEventIds: string[];
+  notifiedEventFingerprints: NotifiedEventFingerprint[];
   notifiedSwarmKeys: string[];
   notifiedHitIds: string[];
   regionRiskSnapshots: Record<string, RegionRiskSnapshot>;
@@ -121,6 +131,7 @@ const DEFAULT_STORED_SETTINGS: StoredNotificationSettings = {
 const DEFAULT_STATE: StoredNotificationState = {
   initialized: false,
   notifiedEventIds: [],
+  notifiedEventFingerprints: [],
   notifiedSwarmKeys: [],
   notifiedHitIds: [],
   regionRiskSnapshots: {},
@@ -129,6 +140,7 @@ const DEFAULT_STATE: StoredNotificationState = {
 
 let cachedSettings: StoredNotificationSettings | null = null;
 let cachedState: StoredNotificationState | null = null;
+let evalQueue: Promise<unknown> = Promise.resolve();
 
 function ensureDataDir() {
   const dir = resolveDataDir();
@@ -176,16 +188,21 @@ function loadState(): StoredNotificationState {
     if (fs.existsSync(stateFile)) {
       const raw = fs.readFileSync(stateFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoredNotificationState>;
+      const alertHistory = Array.isArray(parsed.alertHistory) ? parsed.alertHistory : [];
+      const fingerprints = Array.isArray(parsed.notifiedEventFingerprints)
+        ? parsed.notifiedEventFingerprints
+        : [];
       cachedState = {
         initialized: Boolean(parsed.initialized),
         notifiedEventIds: Array.isArray(parsed.notifiedEventIds) ? parsed.notifiedEventIds : [],
+        notifiedEventFingerprints: fingerprints,
         notifiedSwarmKeys: Array.isArray(parsed.notifiedSwarmKeys) ? parsed.notifiedSwarmKeys : [],
         notifiedHitIds: Array.isArray(parsed.notifiedHitIds) ? parsed.notifiedHitIds : [],
         regionRiskSnapshots:
           parsed.regionRiskSnapshots && typeof parsed.regionRiskSnapshots === 'object'
             ? parsed.regionRiskSnapshots
             : {},
-        alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : [],
+        alertHistory,
       };
       return cachedState;
     }
@@ -558,7 +575,46 @@ export function markAllServerAlertsRead(): AppNotification[] {
   return state.alertHistory;
 }
 
-export async function evaluateAndDispatchNotifications(params: {
+function collectEventIds(ev: EarthquakeEvent): string[] {
+  const ids = [ev.id];
+  if (ev.kandilliId) ids.push(ev.kandilliId);
+  if (ev.afadId) {
+    ids.push(ev.afadId);
+    ids.push(`afad_${ev.afadId}`);
+  }
+  return ids;
+}
+
+function isSameEarthquakeFingerprint(ev: EarthquakeEvent, fp: NotifiedEventFingerprint): boolean {
+  if (Math.abs(ev.timestamp - fp.timestamp) > 75_000) return false;
+  return haversineKm(ev.latitude, ev.longitude, fp.lat, fp.lon) <= 45;
+}
+
+function toFingerprint(ev: EarthquakeEvent): NotifiedEventFingerprint {
+  return {
+    id: ev.id,
+    altIds: collectEventIds(ev),
+    timestamp: ev.timestamp,
+    lat: ev.latitude,
+    lon: ev.longitude,
+    mag: ev.magnitude,
+  };
+}
+
+export function evaluateAndDispatchNotifications(params: {
+  events: EarthquakeEvent[];
+  swarms: SwarmAlert[];
+  regionalForecasts: RegionalForecast[];
+  criticalSurgeHits: CriticalSurgeHitLog[];
+  windowDays: number;
+  nowMs: number;
+}): Promise<AppNotification[]> {
+  const run = evalQueue.then(() => evaluateAndDispatchNotificationsInternal(params));
+  evalQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function evaluateAndDispatchNotificationsInternal(params: {
   events: EarthquakeEvent[];
   swarms: SwarmAlert[];
   regionalForecasts: RegionalForecast[];
@@ -633,9 +689,18 @@ export async function evaluateAndDispatchNotifications(params: {
     }
   }
 
+  const recentSeedEvents = events.filter((e) => nowMs - e.timestamp <= 24 * 60 * 60 * 1000).slice(0, 500);
+
   // First boot initialization: record baselines without spamming old events
   if (!state.initialized) {
-    state.notifiedEventIds = events.slice(0, 500).map((e) => e.id);
+    const seedIds = new Set<string>();
+    const seedFingerprints: NotifiedEventFingerprint[] = [];
+    for (const ev of recentSeedEvents) {
+      for (const id of collectEventIds(ev)) seedIds.add(id);
+      seedFingerprints.push(toFingerprint(ev));
+    }
+    state.notifiedEventIds = Array.from(seedIds).slice(0, 1200);
+    state.notifiedEventFingerprints = seedFingerprints;
     state.notifiedSwarmKeys = swarms.map((s) => `${s.id}_${s.severity}`);
     state.notifiedHitIds = criticalSurgeHits.map((h) => h.hitId);
     for (const target of riskTargets) {
@@ -653,6 +718,12 @@ export async function evaluateAndDispatchNotifications(params: {
 
   let stateDirty = false;
   const knownEventSet = new Set(state.notifiedEventIds);
+  const recentFingerprints: NotifiedEventFingerprint[] = state.notifiedEventFingerprints.filter(
+    (fp) => nowMs - fp.timestamp <= 36 * 60 * 60 * 1000,
+  );
+  if (recentFingerprints.length !== state.notifiedEventFingerprints.length) {
+    stateDirty = true;
+  }
   const knownSwarmSet = new Set(state.notifiedSwarmKeys);
   const knownHitSet = new Set(state.notifiedHitIds);
 
@@ -742,11 +813,38 @@ export async function evaluateAndDispatchNotifications(params: {
   }
 
   // 2. New Earthquakes matching City+Diameter watches (or global fallback)
-  const freshEvents = events.filter(
-    (ev) => !knownEventSet.has(ev.id) && nowMs - ev.timestamp <= 3 * 60 * 60 * 1000,
-  );
-  for (const ev of freshEvents) {
-    knownEventSet.add(ev.id);
+  // Only evaluate recent events (<= 3h); deduplicate by ID, KOERI/AFAD sub-IDs, spatiotemporal match, and alertHistory
+  const recentWindowEvents = events.filter((ev) => nowMs - ev.timestamp <= 3 * 60 * 60 * 1000);
+  for (const ev of recentWindowEvents) {
+    const evIds = collectEventIds(ev);
+    const alreadyKnownById = evIds.some((id) => knownEventSet.has(id));
+    const alreadyKnownByGeoTime = recentFingerprints.some((fp) => isSameEarthquakeFingerprint(ev, fp));
+    const alreadyInHistory = state.alertHistory.some(
+      (hist) =>
+        hist.type === 'EARTHQUAKE' &&
+        (hist.id === `srv_ev_${ev.id}` ||
+          (hist.latitude !== undefined &&
+            hist.longitude !== undefined &&
+            hist.message.includes(ev.localTimeStr) &&
+            haversineKm(hist.latitude, hist.longitude, ev.latitude, ev.longitude) <= 45)),
+    );
+
+    if (alreadyKnownById || alreadyKnownByGeoTime || alreadyInHistory) {
+      for (const id of evIds) {
+        if (!knownEventSet.has(id)) {
+          knownEventSet.add(id);
+          stateDirty = true;
+        }
+      }
+      if (!alreadyKnownByGeoTime) {
+        recentFingerprints.unshift(toFingerprint(ev));
+        stateDirty = true;
+      }
+      continue;
+    }
+
+    for (const id of evIds) knownEventSet.add(id);
+    recentFingerprints.unshift(toFingerprint(ev));
     stateDirty = true;
 
     let matchedRuleName: string | null = null;
@@ -791,14 +889,6 @@ export async function evaluateAndDispatchNotifications(params: {
         priority: ev.magnitude >= 4.5 ? 1 : 0,
         sound: ev.magnitude >= 4.5 ? 'siren' : 'pushover',
       });
-    }
-  }
-
-  // Track older events too so knownEventSet stays complete
-  for (const ev of events) {
-    if (!knownEventSet.has(ev.id)) {
-      knownEventSet.add(ev.id);
-      stateDirty = true;
     }
   }
 
@@ -887,7 +977,18 @@ export async function evaluateAndDispatchNotifications(params: {
   }
 
   if (stateDirty) {
-    state.notifiedEventIds = Array.from(knownEventSet).slice(-650);
+    // Keep only IDs from recent fingerprints + recent 1200 IDs (newest-first, never evicting fresh events)
+    const recentIdSet = new Set<string>();
+    for (const fp of recentFingerprints) {
+      recentIdSet.add(fp.id);
+      for (const alt of fp.altIds) recentIdSet.add(alt);
+    }
+    for (const id of Array.from(knownEventSet)) {
+      recentIdSet.add(id);
+      if (recentIdSet.size >= 1200) break;
+    }
+    state.notifiedEventIds = Array.from(recentIdSet);
+    state.notifiedEventFingerprints = recentFingerprints.slice(0, 600);
     state.notifiedSwarmKeys = Array.from(knownSwarmSet).slice(-120);
     state.notifiedHitIds = Array.from(knownHitSet).slice(-120);
     state.alertHistory = state.alertHistory.slice(0, 60);

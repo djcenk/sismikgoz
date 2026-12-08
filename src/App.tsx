@@ -100,6 +100,7 @@ export default function App() {
   } | null>(null);
 
   const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const seenEventFingerprintsRef = useRef<Array<{ timestamp: number; lat: number; lon: number }>>([]);
   const seenSwarmKeysRef = useRef<Set<string>>(new Set());
   const seenServerNotifIdsRef = useRef<Set<string>>(new Set());
   const initialLoadDoneRef = useRef<boolean>(false);
@@ -213,7 +214,25 @@ export default function App() {
 
   const dispatchNotification = useCallback(
     (notif: AppNotification) => {
-      setNotifications((prev) => [notif, ...prev].slice(0, 40));
+      setNotifications((prev) => {
+        if (prev.some((p) => p.id === notif.id)) return prev;
+        if (
+          notif.type === 'EARTHQUAKE' &&
+          notif.latitude !== undefined &&
+          notif.longitude !== undefined &&
+          prev.some(
+            (p) =>
+              p.type === 'EARTHQUAKE' &&
+              p.latitude !== undefined &&
+              p.longitude !== undefined &&
+              p.message === notif.message &&
+              calcDistanceKm(p.latitude, p.longitude, notif.latitude!, notif.longitude!) <= 45,
+          )
+        ) {
+          return prev;
+        }
+        return [notif, ...prev].slice(0, 40);
+      });
       setActiveToast(notif);
 
       if (settings.soundEnabled) {
@@ -284,7 +303,17 @@ export default function App() {
 
         // Select newest event on initial load if none selected
         if (!initialLoadDoneRef.current) {
-          for (const ev of payload.events) seenEventIdsRef.current.add(ev.id);
+          for (const ev of payload.events) {
+            seenEventIdsRef.current.add(ev.id);
+            if (ev.kandilliId) seenEventIdsRef.current.add(ev.kandilliId);
+            if (ev.afadId) {
+              seenEventIdsRef.current.add(ev.afadId);
+              seenEventIdsRef.current.add(`afad_${ev.afadId}`);
+            }
+          }
+          seenEventFingerprintsRef.current = payload.events
+            .slice(0, 200)
+            .map((ev) => ({ timestamp: ev.timestamp, lat: ev.latitude, lon: ev.longitude }));
           for (const sw of payload.swarms) {
             seenSwarmKeysRef.current.add(`${sw.province}_${sw.severity}`);
           }
@@ -294,9 +323,44 @@ export default function App() {
           initialLoadDoneRef.current = true;
         } else {
           // Check for brand-new earthquakes meeting user rules (city+diameter OR general threshold)
-          const newEvents = payload.events.filter((ev) => !seenEventIdsRef.current.has(ev.id));
+          const nowClientMs = Date.now();
+          seenEventFingerprintsRef.current = seenEventFingerprintsRef.current.filter(
+            (fp) => nowClientMs - fp.timestamp <= 36 * 60 * 60 * 1000,
+          );
+          const newEvents = payload.events.filter((ev) => {
+            if (nowClientMs - ev.timestamp > 3 * 60 * 60 * 1000) return false;
+            const ids = [
+              ev.id,
+              ...(ev.kandilliId ? [ev.kandilliId] : []),
+              ...(ev.afadId ? [ev.afadId, `afad_${ev.afadId}`] : []),
+            ];
+            if (ids.some((id) => seenEventIdsRef.current.has(id))) {
+              for (const id of ids) seenEventIdsRef.current.add(id);
+              return false;
+            }
+            const geoTimeMatch = seenEventFingerprintsRef.current.some(
+              (fp) =>
+                Math.abs(fp.timestamp - ev.timestamp) <= 75_000 &&
+                calcDistanceKm(fp.lat, fp.lon, ev.latitude, ev.longitude) <= 45,
+            );
+            if (geoTimeMatch) {
+              for (const id of ids) seenEventIdsRef.current.add(id);
+              return false;
+            }
+            return true;
+          });
           for (const ev of newEvents) {
             seenEventIdsRef.current.add(ev.id);
+            if (ev.kandilliId) seenEventIdsRef.current.add(ev.kandilliId);
+            if (ev.afadId) {
+              seenEventIdsRef.current.add(ev.afadId);
+              seenEventIdsRef.current.add(`afad_${ev.afadId}`);
+            }
+            seenEventFingerprintsRef.current.unshift({
+              timestamp: ev.timestamp,
+              lat: ev.latitude,
+              lon: ev.longitude,
+            });
             let matchedLabel: string | null = null;
 
             if (settings.regionWatches.length > 0) {
@@ -517,7 +581,7 @@ export default function App() {
   };
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const appVersion = data?.appVersion || '1.1.0';
+  const appVersion = data?.appVersion || '1.1.1';
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#080B12] text-slate-900 dark:text-slate-100 flex flex-col">
