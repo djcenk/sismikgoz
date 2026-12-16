@@ -13,6 +13,11 @@ import type {
   RiskLevel,
   SwarmAlert,
 } from '../src/types/seismic.ts';
+import {
+  criticalReminderDayKey,
+  formatSurgeHitMessage,
+  shouldSendCriticalDailyReminder,
+} from './criticalRules.ts';
 import { resolveDataDir } from './dataDir.ts';
 import { estimateGutenbergRichter } from './forecastEngine.ts';
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
@@ -112,6 +117,7 @@ interface StoredNotificationState {
   notifiedHitIds: string[];
   regionRiskSnapshots: Record<string, RegionRiskSnapshot>;
   alertHistory: AppNotification[];
+  lastCriticalReminderDayKey: string | null;
 }
 
 const DEFAULT_STORED_SETTINGS: StoredNotificationSettings = {
@@ -136,6 +142,7 @@ const DEFAULT_STATE: StoredNotificationState = {
   notifiedHitIds: [],
   regionRiskSnapshots: {},
   alertHistory: [],
+  lastCriticalReminderDayKey: null,
 };
 
 let cachedSettings: StoredNotificationSettings | null = null;
@@ -203,6 +210,10 @@ function loadState(): StoredNotificationState {
             ? parsed.regionRiskSnapshots
             : {},
         alertHistory,
+        lastCriticalReminderDayKey:
+          typeof parsed.lastCriticalReminderDayKey === 'string'
+            ? parsed.lastCriticalReminderDayKey
+            : null,
       };
       return cachedState;
     }
@@ -568,6 +579,11 @@ export function getServerAlertHistory(): AppNotification[] {
   return loadState().alertHistory;
 }
 
+export function resetNotificationCachesForTests() {
+  cachedSettings = null;
+  cachedState = null;
+}
+
 export function markAllServerAlertsRead(): AppNotification[] {
   const state = loadState();
   state.alertHistory = state.alertHistory.map((item) => ({ ...item, read: true }));
@@ -893,6 +909,7 @@ async function evaluateAndDispatchNotificationsInternal(params: {
   }
 
   // 3. New Seismic Swarm Spikes
+  const swarmKeysBefore = new Set(knownSwarmSet);
   if (settings.swarmAlertsEnabled) {
     for (const sw of swarms) {
       const swKey = `${sw.id}_${sw.severity}`;
@@ -949,7 +966,7 @@ async function evaluateAndDispatchNotificationsInternal(params: {
         type: 'SURGE_HIT',
         severity: 'KRİTİK',
         title: `Kritik Artış Sonrası M ${hit.eventMagnitude.toFixed(1)} · ${hit.regionName}`,
-        message: `${hit.surgeDetectedAtStr} tarihli kritik artış sonrası +${hit.elapsedHours.toFixed(1)} saatte ${hit.eventLocation} konumunda M ${hit.eventMagnitude.toFixed(1)} deprem kaydedildi.`,
+        message: formatSurgeHitMessage(hit),
         timestamp: nowMs,
         read: false,
         latitude: hit.eventLatitude,
@@ -958,6 +975,64 @@ async function evaluateAndDispatchNotificationsInternal(params: {
         province: hit.province,
       };
       pushQueue.push({ notif, priority: 1, sound: 'siren' });
+    }
+  }
+
+  // 5. One daily reminder while a critical rise is still active and stress is still rising.
+  if (settings.swarmAlertsEnabled) {
+    const continuing = swarms
+      .filter((sw) => sw.severity === 'KRİTİK' && swarmKeysBefore.has(`${sw.id}_${sw.severity}`))
+      .filter((sw) => {
+        if (watches.length > 0) {
+          return watches.some(
+            (w) =>
+              haversineKm(w.latitude, w.longitude, sw.centerLat, sw.centerLon) <=
+              w.diameterKm / 2 + sw.radiusKm * 0.4,
+          );
+        }
+        return (
+          settings.watchedProvinces.length === 0 ||
+          settings.watchedProvinces.some((p) =>
+            sw.province.toLocaleLowerCase('tr-TR').includes(p.toLocaleLowerCase('tr-TR')),
+          )
+        );
+      })
+      .sort((a, b) => b.zScore - a.zScore);
+
+    const sw = continuing[0];
+    const forecast = sw
+      ? regionalForecasts.find(
+          (reg) =>
+            reg.regionId === sw.id ||
+            haversineKm(reg.centerLat, reg.centerLon, sw.centerLat, sw.centerLon) <=
+              Math.max(sw.radiusKm, reg.radiusKm),
+        )
+      : undefined;
+    const stressRising = forecast?.trend === 'ARTIŞTA';
+    if (
+      sw &&
+      shouldSendCriticalDailyReminder({
+        criticalActive: true,
+        stressRising,
+        nowMs,
+        lastReminderDayKey: state.lastCriticalReminderDayKey,
+      })
+    ) {
+      const notif: AppNotification = {
+        id: `srv_sw_daily_${sw.id}_${criticalReminderDayKey(nowMs)}`,
+        type: 'SWARM',
+        severity: 'KRİTİK',
+        title: `Kritik Artış Sürüyor: ${sw.regionName}`,
+        message: `${sw.regionName} kümesinde kritik artış devam ediyor ve stres hâlâ yükseliyor.`,
+        timestamp: nowMs,
+        read: false,
+        latitude: sw.centerLat,
+        longitude: sw.centerLon,
+        province: sw.province,
+      };
+      pushQueue.push({ notif, priority: 1, sound: 'siren' });
+      state.lastCriticalReminderDayKey = criticalReminderDayKey(nowMs);
+      stateDirty = true;
     }
   }
 

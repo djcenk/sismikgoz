@@ -6,6 +6,7 @@ import type {
   EarthquakeEvent,
   SwarmAlert,
 } from '../src/types/seismic.ts';
+import { isCriticalActivity } from './criticalRules.ts';
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
 
 const DATA_DIR = process.env.SISMIKGOZ_DATA_DIR
@@ -80,6 +81,10 @@ function isSameEarthquakeHit(existing: CriticalSurgeHitLog, ev: EarthquakeEvent)
   return false;
 }
 
+export function resetSurgeVerificationForTests() {
+  memoryStore = null;
+}
+
 export function syncCriticalSurgeVerification(params: {
   swarms: SwarmAlert[];
   fullCatalog: EarthquakeEvent[];
@@ -111,11 +116,16 @@ export function syncCriticalSurgeVerification(params: {
         haversineKm(w.centerLat, w.centerLon, sw.centerLat, sw.centerLon) <= Math.max(45, radiusKm * 0.9),
     );
 
+    const clusterRadiusKm = sw.clusterRadiusKm > 0 ? sw.clusterRadiusKm : radiusKm;
+
     if (existing) {
       if (sw.rateRatio > existing.rateRatio || sw.zScore > existing.zScore) {
         existing.rateRatio = Math.max(existing.rateRatio, sw.rateRatio);
         existing.zScore = Math.max(existing.zScore, sw.zScore);
-        existing.radiusKm = radiusKm;
+        dirty = true;
+      }
+      if (clusterRadiusKm < existing.radiusKm) {
+        existing.radiusKm = clusterRadiusKm;
         dirty = true;
       }
     } else {
@@ -125,7 +135,7 @@ export function syncCriticalSurgeVerification(params: {
         province: sw.province,
         centerLat: sw.centerLat,
         centerLon: sw.centerLon,
-        radiusKm,
+        radiusKm: clusterRadiusKm,
         detectedAtMs: nowMs,
         detectedAtStr: formatIstanbulTime(nowMs),
         expiresAtMs: nowMs + WATCH_WINDOW_MS,
@@ -146,7 +156,7 @@ export function syncCriticalSurgeVerification(params: {
     for (const ev of majorEvents) {
       if (ev.timestamp <= watch.detectedAtMs || ev.timestamp > watch.expiresAtMs) continue;
       const distKm = haversineKm(watch.centerLat, watch.centerLon, ev.latitude, ev.longitude);
-      if (distKm > Math.max(watch.radiusKm, radiusKm)) continue;
+      if (distKm > watch.radiusKm) continue;
 
       if (store.hits.some((h) => isSameEarthquakeHit(h, ev))) continue;
 
@@ -216,8 +226,22 @@ export function syncCriticalSurgeVerification(params: {
       );
       const maxPriorMag = Math.max(...prior24h.map((e) => e.magnitude));
 
-      const wasCriticalPrior = zScore >= 3.8 || prior24h.length >= 14 || maxPriorMag >= 4.5;
+      const wasCriticalPrior = isCriticalActivity({
+        zScore,
+        rateRatio,
+        count24h: prior24h.length,
+        maxMagnitude: maxPriorMag,
+        baselineDailyAvg,
+      });
       if (!wasCriticalPrior) continue;
+
+      const centroidLat = prior24h.reduce((sum, e) => sum + e.latitude, 0) / prior24h.length;
+      const centroidLon = prior24h.reduce((sum, e) => sum + e.longitude, 0) / prior24h.length;
+      const clusterExtentKm = Math.max(
+        ...prior24h.map((e) => haversineKm(centroidLat, centroidLon, e.latitude, e.longitude)),
+      );
+      const distFromCluster = haversineKm(centroidLat, centroidLon, ev4.latitude, ev4.longitude);
+      if (distFromCluster > Math.max(clusterExtentKm, 1)) continue;
 
       const hit: CriticalSurgeHitLog = {
         hitId: `hist_${ev4.province}_${tCheck}_${ev4.id}`,
@@ -235,7 +259,7 @@ export function syncCriticalSurgeVerification(params: {
         eventLocation: ev4.location,
         eventLatitude: ev4.latitude,
         eventLongitude: ev4.longitude,
-        distanceKm: 0,
+        distanceKm: Number(distFromCluster.toFixed(1)),
         elapsedHours: hoursBefore,
         loggedAtStr: formatIstanbulTime(nowMs),
         sourceMode: 'GEÇMİŞ_TARAMA',

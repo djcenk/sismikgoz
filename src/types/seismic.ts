@@ -35,6 +35,8 @@ export interface SwarmAlert {
   centerLat: number;
   centerLon: number;
   radiusKm: number;
+  /** Distance from the cluster center to its outermost member event. */
+  clusterRadiusKm: number;
   severity: AlertSeverity;
   eventCount24h: number;
   eventCount72h: number;

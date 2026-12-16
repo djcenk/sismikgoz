@@ -12,6 +12,7 @@ import type {
   TimeSeriesBucket,
 } from '../src/types/seismic.ts';
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
+import { isCriticalActivity } from './criticalRules.ts';
 import { syncCriticalSurgeVerification } from './surgeVerificationLog.ts';
 
 function pointToSegmentKm(
@@ -241,8 +242,21 @@ export function detectSwarms(
     const topProvince =
       [...provinceCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || cluster[0].province;
 
+    const memberExtentKm = Math.max(
+      ...cluster.map((e) => haversineKm(centerLat, centerLon, e.latitude, e.longitude)),
+    );
+    const clusterRadiusKm = Number(Math.max(5, memberExtentKm).toFixed(1));
+
     let severity: 'KRİTİK' | 'YÜKSEK' | 'ORTA' = 'ORTA';
-    if (zScore >= 3.8 || maxMagnitude >= 4.5 || cluster24h.length >= 14) {
+    if (
+      isCriticalActivity({
+        zScore,
+        rateRatio,
+        count24h: cluster24h.length,
+        maxMagnitude,
+        baselineDailyAvg,
+      })
+    ) {
       severity = 'KRİTİK';
     } else if (zScore >= 2.2 || maxMagnitude >= 3.8 || cluster24h.length >= 7) {
       severity = 'YÜKSEK';
@@ -259,6 +273,7 @@ export function detectSwarms(
       centerLat: Number(centerLat.toFixed(4)),
       centerLon: Number(centerLon.toFixed(4)),
       radiusKm,
+      clusterRadiusKm,
       severity,
       eventCount24h: cluster24h.length,
       eventCount72h: cluster72h.length,
