@@ -98,6 +98,12 @@ interface PendingRiskChange {
   sinceMs: number;
 }
 
+interface RiskSample {
+  ts: number;
+  score: number;
+  level: RiskLevel;
+}
+
 interface RegionRiskSnapshot {
   score: number;
   level: RiskLevel;
@@ -105,9 +111,16 @@ interface RegionRiskSnapshot {
   name: string;
   /** Set when a Risk Arttı / Risk Azaldı crossing is seen; cleared if it reverses before the dwell. */
   pendingRiskChange?: PendingRiskChange;
+  /** Recent score/level samples so a boundary can be compared with ~2 hours ago across restarts. */
+  history?: RiskSample[];
 }
 
-const RISK_CHANGE_DWELL_MS = 5 * 60 * 1000;
+/** Same-direction hold before either a large jump or a boundary crossing may notify. */
+const RISK_DIRECTION_DWELL_MS = 30 * 60 * 1000;
+/** Boundary crossings also have to still differ from the level this far in the past. */
+const RISK_BOUNDARY_LOOKBACK_MS = 120 * 60 * 1000;
+const RISK_HISTORY_RETENTION_MS = 3 * 60 * 60 * 1000;
+const RISK_HISTORY_HEARTBEAT_MS = 10 * 60 * 1000;
 
 interface NotifiedEventFingerprint {
   id: string;
@@ -534,6 +547,39 @@ function riskLevelRank(level: RiskLevel): number {
   }
 }
 
+function nextRiskHistory(prev: RiskSample[] | undefined, sample: RiskSample, nowMs: number): RiskSample[] {
+  const cutoff = nowMs - RISK_HISTORY_RETENTION_MS;
+  const pruned = (prev ?? []).filter(
+    (entry) =>
+      !!entry &&
+      Number.isFinite(entry.ts) &&
+      entry.ts >= cutoff &&
+      Number.isFinite(entry.score) &&
+      typeof entry.level === 'string',
+  );
+  const last = pruned[pruned.length - 1];
+  const skipAppend =
+    !!last &&
+    last.level === sample.level &&
+    last.score === sample.score &&
+    sample.ts - last.ts < RISK_HISTORY_HEARTBEAT_MS;
+  if (skipAppend) {
+    if ((prev?.length ?? 0) === pruned.length) return prev ?? pruned;
+    return pruned;
+  }
+  const next = pruned.slice();
+  next.push({ ts: sample.ts, score: sample.score, level: sample.level });
+  return next.length > 500 ? next.slice(next.length - 500) : next;
+}
+
+function riskLevelAtOrBefore(history: RiskSample[] | undefined, cutoffMs: number): RiskLevel | null {
+  let found: RiskLevel | null = null;
+  for (const sample of history ?? []) {
+    if (Number.isFinite(sample.ts) && sample.ts <= cutoffMs) found = sample.level;
+  }
+  return found;
+}
+
 function computeZoneRisk(
   catalogEvents: EarthquakeEvent[],
   swarms: SwarmAlert[],
@@ -742,6 +788,7 @@ async function evaluateAndDispatchNotificationsInternal(params: {
         level: target.metrics.level,
         updatedAtMs: nowMs,
         name: target.name,
+        history: [{ ts: nowMs, score: target.metrics.score, level: target.metrics.level }],
       };
     }
     state.initialized = true;
@@ -773,6 +820,7 @@ async function evaluateAndDispatchNotificationsInternal(params: {
         level: curr.level,
         updatedAtMs: nowMs,
         name: target.name,
+        history: [{ ts: nowMs, score: curr.score, level: curr.level }],
       };
       stateDirty = true;
       continue;
@@ -789,6 +837,24 @@ async function evaluateAndDispatchNotificationsInternal(params: {
     const rise = leveledUp || sharpJump;
     const fall = leveledDown || sharpDrop;
     const pending = readPendingRiskChange(prev);
+    const history = nextRiskHistory(prev.history, { ts: nowMs, score: curr.score, level: curr.level }, nowMs);
+    const rankDelta = currRank - prevRank;
+    const largeMove = scoreDiff >= 14 || scoreDiff <= -15 || Math.abs(rankDelta) >= 2;
+    let snapshotWritten = false;
+
+    const confirmedAgainstLookback = (direction: 'up' | 'down') => {
+      if (largeMove) return true;
+      const pastLevel = riskLevelAtOrBefore(history, nowMs - RISK_BOUNDARY_LOOKBACK_MS);
+      if (!pastLevel) return false;
+      const pastRank = riskLevelRank(pastLevel);
+      return direction === 'up' ? currRank > pastRank : currRank < pastRank;
+    };
+
+    const writeSnapshot = (next: RegionRiskSnapshot) => {
+      state.regionRiskSnapshots[target.key] = next;
+      stateDirty = true;
+      snapshotWritten = true;
+    };
 
     const keepBaseline = (pendingRiskChange?: PendingRiskChange) => {
       const next: RegionRiskSnapshot = {
@@ -796,17 +862,15 @@ async function evaluateAndDispatchNotificationsInternal(params: {
         level: prev.level,
         updatedAtMs: prev.updatedAtMs,
         name: prev.name,
+        history,
       };
       if (pendingRiskChange) next.pendingRiskChange = pendingRiskChange;
-      state.regionRiskSnapshots[target.key] = next;
-      stateDirty = true;
+      writeSnapshot(next);
     };
 
     if (target.notify && rise) {
       const armed = pending?.direction === 'up' ? pending : null;
-      if (!armed) {
-        keepBaseline({ direction: 'up', sinceMs: nowMs });
-      } else if (nowMs - armed.sinceMs >= RISK_CHANGE_DWELL_MS) {
+      if (armed && nowMs - armed.sinceMs >= RISK_DIRECTION_DWELL_MS && confirmedAgainstLookback('up')) {
         const notif: AppNotification = {
           id: `risk_up_${target.key}_${nowMs}`,
           type: 'RISK_INCREASE',
@@ -820,19 +884,19 @@ async function evaluateAndDispatchNotificationsInternal(params: {
           province: target.name,
         };
         pushQueue.push({ notif, priority: 1, sound: 'siren' });
-        state.regionRiskSnapshots[target.key] = {
+        writeSnapshot({
           score: curr.score,
           level: curr.level,
           updatedAtMs: nowMs,
           name: target.name,
-        };
-        stateDirty = true;
+          history,
+        });
+      } else {
+        keepBaseline(armed ?? { direction: 'up', sinceMs: nowMs });
       }
     } else if (target.notify && fall) {
       const armed = pending?.direction === 'down' ? pending : null;
-      if (!armed) {
-        keepBaseline({ direction: 'down', sinceMs: nowMs });
-      } else if (nowMs - armed.sinceMs >= RISK_CHANGE_DWELL_MS) {
+      if (armed && nowMs - armed.sinceMs >= RISK_DIRECTION_DWELL_MS && confirmedAgainstLookback('down')) {
         const notif: AppNotification = {
           id: `risk_dn_${target.key}_${nowMs}`,
           type: 'RISK_DECREASE',
@@ -846,13 +910,15 @@ async function evaluateAndDispatchNotificationsInternal(params: {
           province: target.name,
         };
         pushQueue.push({ notif, priority: 0, sound: 'pushover' });
-        state.regionRiskSnapshots[target.key] = {
+        writeSnapshot({
           score: curr.score,
           level: curr.level,
           updatedAtMs: nowMs,
           name: target.name,
-        };
-        stateDirty = true;
+          history,
+        });
+      } else {
+        keepBaseline(armed ?? { direction: 'down', sinceMs: nowMs });
       }
     } else if (pending) {
       keepBaseline();
@@ -861,14 +927,25 @@ async function evaluateAndDispatchNotificationsInternal(params: {
       if (currRank === prevRank && Math.abs(scoreDiff) < 3) {
         // Keep anchor stable to allow detecting gradual cumulative drift
       } else if (!target.notify) {
-        state.regionRiskSnapshots[target.key] = {
+        writeSnapshot({
           score: curr.score,
           level: curr.level,
           updatedAtMs: nowMs,
           name: target.name,
-        };
-        stateDirty = true;
+          history,
+        });
       }
+    }
+
+    if (!snapshotWritten && history !== prev.history) {
+      writeSnapshot({
+        score: prev.score,
+        level: prev.level,
+        updatedAtMs: prev.updatedAtMs,
+        name: prev.name,
+        history,
+        ...(pending ? { pendingRiskChange: pending } : {}),
+      });
     }
   }
 
