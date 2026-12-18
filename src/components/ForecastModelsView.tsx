@@ -415,44 +415,9 @@ export default function ForecastModelsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-                {data.criticalSurgeWatches.map((watch) => {
-                  const matched = data.criticalSurgeHits.find((hit) => hit.watchId === watch.watchId);
-                  if (matched) return null;
-                  return (
-                    <tr
-                      key={watch.watchId}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition-colors"
-                    >
-                      <td className="py-2.5 px-4">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">
-                          {watch.regionName}
-                        </div>
-                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {watch.rateRatio.toFixed(1)}x hız · +{watch.zScore.toFixed(1)}σ
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {watch.detectedAtStr}
-                      </td>
-                      <td className="py-2.5 px-4 text-slate-500 dark:text-slate-400">
-                        İzleniyor — henüz M ≥ 4.0 yok
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        7 gün
-                      </td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => onFocusPoint(watch.centerLat, watch.centerLon)}
-                          className="text-xs font-medium text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
-                        >
-                          Odakla
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {data.criticalSurgeHits.map((hit) => (
+                {[...data.criticalSurgeHits]
+                  .sort((a, b) => b.eventTimeMs - a.eventTimeMs)
+                  .map((hit) => (
                   <tr
                     key={hit.hitId}
                     className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition-colors"
@@ -497,6 +462,42 @@ export default function ForecastModelsView({
                     </td>
                   </tr>
                 ))}
+                {[...data.criticalSurgeWatches]
+                  .filter((watch) => !data.criticalSurgeHits.some((hit) => hit.watchId === watch.watchId))
+                  .sort((a, b) => b.detectedAtMs - a.detectedAtMs)
+                  .map((watch) => (
+                    <tr
+                      key={watch.watchId}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition-colors"
+                    >
+                      <td className="py-2.5 px-4">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {watch.regionName}
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          {watch.rateRatio.toFixed(1)}x hız · +{watch.zScore.toFixed(1)}σ
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {watch.detectedAtStr}
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-500 dark:text-slate-400">
+                        İzleniyor — henüz M ≥ 4.0 yok
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        7 gün
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onFocusPoint(watch.centerLat, watch.centerLon)}
+                          className="text-xs font-medium text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
+                        >
+                          Odakla
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
           </div>
