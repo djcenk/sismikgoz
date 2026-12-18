@@ -338,17 +338,17 @@ export default function ForecastModelsView({
       )}
 
       {/* Critical Surge Follow-Up M >= 4.0 Verification Logs */}
-      <section className="rounded-lg bg-white dark:bg-[#0F141F] border border-slate-200 dark:border-slate-800 overflow-hidden">
+      <section className="rounded-lg bg-white dark:bg-[#0F141F] border border-slate-200 dark:border-slate-800">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <History className="w-4 h-4 text-rose-500" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Kritik Artış Doğrulama Kayıtları (Sonraki 5 Gün İçinde M ≥ 4.0)
+                Kritik Artış Doğrulama Kayıtları (Sonraki 7 Gün İçinde M ≥ 4.0)
               </h3>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Kritik artış tespit edilen bölgelerde takip eden 5 gün içinde M ≥ 4.0 deprem gerçekleştiğinde kalıcı olarak loglanır · Şu an{' '}
+              Kritik artış tespit edilen bölgelerde takip eden 7 gün içinde M ≥ 4.0 deprem gerçekleştiğinde kalıcı olarak loglanır · Şu an{' '}
               <strong className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
                 {data.criticalSurgeWatches.length}
               </strong>{' '}
@@ -402,7 +402,7 @@ export default function ForecastModelsView({
           )}
         </div>
 
-        {data.criticalSurgeHits.length > 0 ? (
+        {data.criticalSurgeHits.length > 0 || data.criticalSurgeWatches.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -415,6 +415,43 @@ export default function ForecastModelsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                {data.criticalSurgeWatches.map((watch) => {
+                  const matched = data.criticalSurgeHits.find((hit) => hit.watchId === watch.watchId);
+                  if (matched) return null;
+                  return (
+                    <tr
+                      key={watch.watchId}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition-colors"
+                    >
+                      <td className="py-2.5 px-4">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {watch.regionName}
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          {watch.rateRatio.toFixed(1)}x hız · +{watch.zScore.toFixed(1)}σ
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {watch.detectedAtStr}
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-500 dark:text-slate-400">
+                        İzleniyor — henüz M ≥ 4.0 yok
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        7 gün
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onFocusPoint(watch.centerLat, watch.centerLon)}
+                          className="text-xs font-medium text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
+                        >
+                          Odakla
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
                 {data.criticalSurgeHits.map((hit) => (
                   <tr
                     key={hit.hitId}
@@ -465,7 +502,7 @@ export default function ForecastModelsView({
           </div>
         ) : (
           <div className="px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
-            Kritik artış uyarısı sonrasında henüz 5 gün içinde M ≥ 4.0 düzeyinde yeni bir takip depremi kaydedilmedi. Gerçekleştiğinde tarih, saat ve geçen süre bilgisiyle kalıcı olarak burada listelenir.
+            Kritik artış uyarısı sonrasında henüz 7 gün içinde M ≥ 4.0 düzeyinde yeni bir takip depremi kaydedilmedi. Gerçekleştiğinde tarih, saat ve geçen süre bilgisiyle kalıcı olarak burada listelenir.
           </div>
         )}
       </section>

@@ -15,7 +15,8 @@ const DATA_DIR = process.env.SISMIKGOZ_DATA_DIR
 const STORE_PATH = path.join(DATA_DIR, 'surge-verification.json');
 const TEXT_LOG_PATH = path.join(DATA_DIR, 'critical-surge-hits.log');
 
-const WATCH_WINDOW_MS = 5 * 24 * 60 * 60 * 1000; // 5 days follow-up window
+const WATCH_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days follow-up window
+const LEGACY_WATCH_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const MIN_FOLLOWUP_MAG = 4.0;
 
@@ -99,7 +100,17 @@ export function syncCriticalSurgeVerification(params: {
   let dirty = false;
   const newlyLoggedHits: CriticalSurgeHitLog[] = [];
 
-  // Prune watches expired more than 5 days ago (keep total recent history neat)
+  // Watches opened under the previous 5-day window keep counting through day 7.
+  for (const watch of store.watches) {
+    const span = watch.expiresAtMs - watch.detectedAtMs;
+    if (span > 0 && span <= LEGACY_WATCH_WINDOW_MS + 60_000 && span < WATCH_WINDOW_MS - 60_000) {
+      watch.expiresAtMs = watch.detectedAtMs + WATCH_WINDOW_MS;
+      watch.expiresAtStr = formatIstanbulTime(watch.expiresAtMs);
+      dirty = true;
+    }
+  }
+
+  // Prune watches expired more than 7 days ago (keep total recent history neat)
   const beforeWatchCount = store.watches.length;
   store.watches = store.watches.filter((w) => nowMs - w.expiresAtMs <= WATCH_WINDOW_MS);
   if (store.watches.length !== beforeWatchCount) {
@@ -150,7 +161,7 @@ export function syncCriticalSurgeVerification(params: {
     }
   }
 
-  // 2. Match any M >= 4.0 event occurring strictly AFTER a watch was detected and within its 5-day window
+  // 2. Match any M >= 4.0 event occurring strictly AFTER a watch was detected and within its 7-day window
   const majorEvents = fullCatalog.filter((e) => e.magnitude >= MIN_FOLLOWUP_MAG);
   for (const watch of store.watches) {
     for (const ev of majorEvents) {

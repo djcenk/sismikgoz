@@ -189,6 +189,70 @@ test('M>=4 outside the cluster radius is not a follow-up hit', () => {
   assert.doesNotMatch(message, /Küme dışı/);
 });
 
+test('M>=4 on day 6 still counts and day 8 does not', () => {
+  fs.rmSync(path.join(tmp, 'surge-verification.json'), { force: true });
+  resetSurgeVerificationForTests();
+  const now = Date.parse('2026-06-20T09:00:00Z');
+  const centerLat = 39.2;
+  const centerLon = 28.2;
+  const swarm = {
+    id: 'swarm_window',
+    regionName: 'Balıkesir Kümesi',
+    province: 'Balıkesir',
+    centerLat,
+    centerLon,
+    radiusKm: 75,
+    clusterRadiusKm: 18,
+    severity: 'KRİTİK',
+    eventCount24h: 20,
+    eventCount72h: 40,
+    baselineDailyAvg: 4,
+    rateRatio: 4.2,
+    zScore: 5,
+    maxMagnitude: 3.6,
+    avgDepthKm: 8,
+    bValueLocal: null,
+    energyRatio: 2,
+    detectedAt: '20.06.2026 12:00:00',
+    summary: 'test',
+    recentEvents: [],
+  } satisfies SwarmAlert;
+
+  syncCriticalSurgeVerification({
+    swarms: [swarm],
+    fullCatalog: [],
+    nowMs: now,
+    radiusKm: 75,
+  });
+
+  const day6 = quake('day6-m4', centerLat + 4 / 111, centerLon, 4.1, now + 6 * DAY);
+  const within = syncCriticalSurgeVerification({
+    swarms: [],
+    fullCatalog: [day6],
+    nowMs: now + 6 * DAY + 60_000,
+    radiusKm: 75,
+  });
+  assert.equal(within.criticalSurgeHits.length, 1);
+  assert.equal(within.criticalSurgeHits[0].eventId, 'day6-m4');
+
+  fs.rmSync(path.join(tmp, 'surge-verification.json'), { force: true });
+  resetSurgeVerificationForTests();
+  syncCriticalSurgeVerification({
+    swarms: [swarm],
+    fullCatalog: [],
+    nowMs: now,
+    radiusKm: 75,
+  });
+  const day8 = quake('day8-m4', centerLat + 4 / 111, centerLon, 4.3, now + 8 * DAY);
+  const outside = syncCriticalSurgeVerification({
+    swarms: [],
+    fullCatalog: [day8],
+    nowMs: now + 8 * DAY + 60_000,
+    radiusKm: 75,
+  });
+  assert.equal(outside.criticalSurgeHits.length, 0);
+});
+
 test('daily reminder is once per Istanbul day and only while stress rises', async () => {
   const morning = Date.parse('2026-06-16T07:00:00Z'); // 10:00 Europe/Istanbul
   const beforeWindow = Date.parse('2026-06-16T05:29:00Z'); // 08:29
