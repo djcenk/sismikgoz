@@ -93,12 +93,21 @@ interface StoredNotificationSettings {
   } | null;
 }
 
+interface PendingRiskChange {
+  direction: 'up' | 'down';
+  sinceMs: number;
+}
+
 interface RegionRiskSnapshot {
   score: number;
   level: RiskLevel;
   updatedAtMs: number;
   name: string;
+  /** Set when a Risk Arttı / Risk Azaldı crossing is seen; cleared if it reverses before the dwell. */
+  pendingRiskChange?: PendingRiskChange;
 }
+
+const RISK_CHANGE_DWELL_MS = 5 * 60 * 1000;
 
 interface NotifiedEventFingerprint {
   id: string;
@@ -504,6 +513,14 @@ export async function sendPushoverMessage(params: {
   }
 }
 
+function readPendingRiskChange(snapshot: RegionRiskSnapshot): PendingRiskChange | null {
+  const pending = snapshot.pendingRiskChange;
+  if (!pending) return null;
+  if (pending.direction !== 'up' && pending.direction !== 'down') return null;
+  if (!Number.isFinite(pending.sinceMs)) return null;
+  return { direction: pending.direction, sinceMs: pending.sinceMs };
+}
+
 function riskLevelRank(level: RiskLevel): number {
   switch (level) {
     case 'KRİTİK':
@@ -769,49 +786,76 @@ async function evaluateAndDispatchNotificationsInternal(params: {
     const sharpJump = currRank === prevRank && scoreDiff >= 14 && curr.score >= 48;
     const leveledDown = currRank < prevRank && scoreDiff <= -5;
     const sharpDrop = currRank === prevRank && scoreDiff <= -15 && prev.score >= 48;
+    const rise = leveledUp || sharpJump;
+    const fall = leveledDown || sharpDrop;
+    const pending = readPendingRiskChange(prev);
 
-    if (target.notify && (leveledUp || sharpJump)) {
-      const notif: AppNotification = {
-        id: `risk_up_${target.key}_${nowMs}`,
-        type: 'RISK_INCREASE',
-        severity: curr.level === 'KRİTİK' ? 'KRİTİK' : 'YÜKSEK',
-        title: `▲ Risk Arttı: ${target.name}`,
-        message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine yükseldi. Son 24s: ${curr.events24h} deprem, hız ${curr.staLtaRatio.toFixed(1)}x, maks M ${curr.maxMag30d.toFixed(1)}.`,
-        timestamp: nowMs,
-        read: false,
-        latitude: target.lat,
-        longitude: target.lon,
-        province: target.name,
+    const keepBaseline = (pendingRiskChange?: PendingRiskChange) => {
+      const next: RegionRiskSnapshot = {
+        score: prev.score,
+        level: prev.level,
+        updatedAtMs: prev.updatedAtMs,
+        name: prev.name,
       };
-      pushQueue.push({ notif, priority: 1, sound: 'siren' });
-      state.regionRiskSnapshots[target.key] = {
-        score: curr.score,
-        level: curr.level,
-        updatedAtMs: nowMs,
-        name: target.name,
-      };
+      if (pendingRiskChange) next.pendingRiskChange = pendingRiskChange;
+      state.regionRiskSnapshots[target.key] = next;
       stateDirty = true;
-    } else if (target.notify && (leveledDown || sharpDrop)) {
-      const notif: AppNotification = {
-        id: `risk_dn_${target.key}_${nowMs}`,
-        type: 'RISK_DECREASE',
-        severity: 'ORTA',
-        title: `▼ Risk Azaldı: ${target.name}`,
-        message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine geriledi. Son 24s hız: ${curr.staLtaRatio.toFixed(1)}x.`,
-        timestamp: nowMs,
-        read: false,
-        latitude: target.lat,
-        longitude: target.lon,
-        province: target.name,
-      };
-      pushQueue.push({ notif, priority: 0, sound: 'pushover' });
-      state.regionRiskSnapshots[target.key] = {
-        score: curr.score,
-        level: curr.level,
-        updatedAtMs: nowMs,
-        name: target.name,
-      };
-      stateDirty = true;
+    };
+
+    if (target.notify && rise) {
+      const armed = pending?.direction === 'up' ? pending : null;
+      if (!armed) {
+        keepBaseline({ direction: 'up', sinceMs: nowMs });
+      } else if (nowMs - armed.sinceMs >= RISK_CHANGE_DWELL_MS) {
+        const notif: AppNotification = {
+          id: `risk_up_${target.key}_${nowMs}`,
+          type: 'RISK_INCREASE',
+          severity: curr.level === 'KRİTİK' ? 'KRİTİK' : 'YÜKSEK',
+          title: `▲ Risk Arttı: ${target.name}`,
+          message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine yükseldi. Son 24s: ${curr.events24h} deprem, hız ${curr.staLtaRatio.toFixed(1)}x, maks M ${curr.maxMag30d.toFixed(1)}.`,
+          timestamp: nowMs,
+          read: false,
+          latitude: target.lat,
+          longitude: target.lon,
+          province: target.name,
+        };
+        pushQueue.push({ notif, priority: 1, sound: 'siren' });
+        state.regionRiskSnapshots[target.key] = {
+          score: curr.score,
+          level: curr.level,
+          updatedAtMs: nowMs,
+          name: target.name,
+        };
+        stateDirty = true;
+      }
+    } else if (target.notify && fall) {
+      const armed = pending?.direction === 'down' ? pending : null;
+      if (!armed) {
+        keepBaseline({ direction: 'down', sinceMs: nowMs });
+      } else if (nowMs - armed.sinceMs >= RISK_CHANGE_DWELL_MS) {
+        const notif: AppNotification = {
+          id: `risk_dn_${target.key}_${nowMs}`,
+          type: 'RISK_DECREASE',
+          severity: 'ORTA',
+          title: `▼ Risk Azaldı: ${target.name}`,
+          message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine geriledi. Son 24s hız: ${curr.staLtaRatio.toFixed(1)}x.`,
+          timestamp: nowMs,
+          read: false,
+          latitude: target.lat,
+          longitude: target.lon,
+          province: target.name,
+        };
+        pushQueue.push({ notif, priority: 0, sound: 'pushover' });
+        state.regionRiskSnapshots[target.key] = {
+          score: curr.score,
+          level: curr.level,
+          updatedAtMs: nowMs,
+          name: target.name,
+        };
+        stateDirty = true;
+      }
+    } else if (pending) {
+      keepBaseline();
     } else if (Math.abs(scoreDiff) >= 1) {
       // Keep snapshot quietly updated on minor drift without altering baseline threshold until change
       if (currRank === prevRank && Math.abs(scoreDiff) < 3) {
