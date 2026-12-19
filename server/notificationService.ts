@@ -117,6 +117,8 @@ interface RegionRiskSnapshot {
 
 /** Same-direction hold before either a large jump or a boundary crossing may notify. */
 const RISK_DIRECTION_DWELL_MS = 30 * 60 * 1000;
+/** Aktivite Artışı only when the printed swarm rate is clearly above its baseline. */
+const SWARM_NOTIFY_MIN_RATE_RATIO = 1.5;
 /** Boundary crossings also have to still differ from the level this far in the past. */
 const RISK_BOUNDARY_LOOKBACK_MS = 120 * 60 * 1000;
 const RISK_HISTORY_RETENTION_MS = 3 * 60 * 60 * 1000;
@@ -572,6 +574,10 @@ function nextRiskHistory(prev: RiskSample[] | undefined, sample: RiskSample, now
   return next.length > 500 ? next.slice(next.length - 500) : next;
 }
 
+function swarmCriticalAlreadySent(known: Set<string>, swarmId: string): boolean {
+  return known.has(swarmId) || known.has(`${swarmId}_KRİTİK`);
+}
+
 function riskLevelAtOrBefore(history: RiskSample[] | undefined, cutoffMs: number): RiskLevel | null {
   let found: RiskLevel | null = null;
   for (const sample of history ?? []) {
@@ -842,8 +848,11 @@ async function evaluateAndDispatchNotificationsInternal(params: {
     const largeMove = scoreDiff >= 14 || scoreDiff <= -15 || Math.abs(rankDelta) >= 2;
     let snapshotWritten = false;
 
+    const enteringCritical = curr.level === 'KRİTİK' && prev.level !== 'KRİTİK';
+
     const confirmedAgainstLookback = (direction: 'up' | 'down') => {
-      if (largeMove) return true;
+      // First entry into KRİTİK is the large/critical path: 30 minutes at KRİTİK, no 2-hour lookback.
+      if (largeMove || (direction === 'up' && enteringCritical)) return true;
       const pastLevel = riskLevelAtOrBefore(history, nowMs - RISK_BOUNDARY_LOOKBACK_MS);
       if (!pastLevel) return false;
       const pastRank = riskLevelRank(pastLevel);
@@ -871,19 +880,22 @@ async function evaluateAndDispatchNotificationsInternal(params: {
     if (target.notify && rise) {
       const armed = pending?.direction === 'up' ? pending : null;
       if (armed && nowMs - armed.sinceMs >= RISK_DIRECTION_DWELL_MS && confirmedAgainstLookback('up')) {
-        const notif: AppNotification = {
-          id: `risk_up_${target.key}_${nowMs}`,
-          type: 'RISK_INCREASE',
-          severity: curr.level === 'KRİTİK' ? 'KRİTİK' : 'YÜKSEK',
-          title: `▲ Risk Arttı: ${target.name}`,
-          message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine yükseldi. Son 24s: ${curr.events24h} deprem, hız ${curr.staLtaRatio.toFixed(1)}x, maks M ${curr.maxMag30d.toFixed(1)}.`,
-          timestamp: nowMs,
-          read: false,
-          latitude: target.lat,
-          longitude: target.lon,
-          province: target.name,
-        };
-        pushQueue.push({ notif, priority: 1, sound: 'siren' });
+        // Only a rise whose new level is KRİTİK (score ≥ 72) is visible. Lower rises still settle the snapshot.
+        if (curr.level === 'KRİTİK') {
+          const notif: AppNotification = {
+            id: `risk_up_${target.key}_${nowMs}`,
+            type: 'RISK_INCREASE',
+            severity: 'KRİTİK',
+            title: `▲ Risk Arttı: ${target.name}`,
+            message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine yükseldi. Son 24s: ${curr.events24h} deprem, hız ${curr.staLtaRatio.toFixed(1)}x, maks M ${curr.maxMag30d.toFixed(1)}.`,
+            timestamp: nowMs,
+            read: false,
+            latitude: target.lat,
+            longitude: target.lon,
+            province: target.name,
+          };
+          pushQueue.push({ notif, priority: 1, sound: 'siren' });
+        }
         writeSnapshot({
           score: curr.score,
           level: curr.level,
@@ -897,19 +909,7 @@ async function evaluateAndDispatchNotificationsInternal(params: {
     } else if (target.notify && fall) {
       const armed = pending?.direction === 'down' ? pending : null;
       if (armed && nowMs - armed.sinceMs >= RISK_DIRECTION_DWELL_MS && confirmedAgainstLookback('down')) {
-        const notif: AppNotification = {
-          id: `risk_dn_${target.key}_${nowMs}`,
-          type: 'RISK_DECREASE',
-          severity: 'ORTA',
-          title: `▼ Risk Azaldı: ${target.name}`,
-          message: `Risk ${prev.level} (${prev.score.toFixed(0)}) → ${curr.level} (${curr.score.toFixed(0)}/100) seviyesine geriledi. Son 24s hız: ${curr.staLtaRatio.toFixed(1)}x.`,
-          timestamp: nowMs,
-          read: false,
-          latitude: target.lat,
-          longitude: target.lon,
-          province: target.name,
-        };
-        pushQueue.push({ notif, priority: 0, sound: 'pushover' });
+        // Track the fall so the baseline moves, but never Pushover and never a visible row.
         writeSnapshot({
           score: curr.score,
           level: curr.level,
@@ -1033,11 +1033,12 @@ async function evaluateAndDispatchNotificationsInternal(params: {
   const swarmKeysBefore = new Set(knownSwarmSet);
   if (settings.swarmAlertsEnabled) {
     for (const sw of swarms) {
-      const swKey = `${sw.id}_${sw.severity}`;
-      if (knownSwarmSet.has(swKey)) continue;
-      knownSwarmSet.add(swKey);
-      stateDirty = true;
+      // One Aktivite Artışı per swarm, the first time it is KRİTİK and clearly above baseline.
+      if (sw.severity !== 'KRİTİK') continue;
+      if (sw.rateRatio < SWARM_NOTIFY_MIN_RATE_RATIO) continue;
+      if (swarmCriticalAlreadySent(knownSwarmSet, sw.id)) continue;
 
+      const swKey = `${sw.id}_KRİTİK`;
       let matched = false;
       if (watches.length > 0) {
         matched = watches.some(
@@ -1054,10 +1055,13 @@ async function evaluateAndDispatchNotificationsInternal(params: {
       }
 
       if (matched) {
+        knownSwarmSet.add(sw.id);
+        knownSwarmSet.add(swKey);
+        stateDirty = true;
         const notif: AppNotification = {
           id: `srv_sw_${swKey}_${nowMs}`,
           type: 'SWARM',
-          severity: sw.severity,
+          severity: 'KRİTİK',
           title: `Aktivite Artışı (${sw.severity}): ${sw.regionName}`,
           message: sw.summary,
           timestamp: nowMs,
@@ -1068,8 +1072,8 @@ async function evaluateAndDispatchNotificationsInternal(params: {
         };
         pushQueue.push({
           notif,
-          priority: sw.severity === 'KRİTİK' ? 1 : 0,
-          sound: sw.severity === 'KRİTİK' ? 'siren' : 'pushover',
+          priority: 1,
+          sound: 'siren',
         });
       }
     }
@@ -1102,7 +1106,11 @@ async function evaluateAndDispatchNotificationsInternal(params: {
   // 5. One daily reminder while a critical rise is still active and stress is still rising.
   if (settings.swarmAlertsEnabled) {
     const continuing = swarms
-      .filter((sw) => sw.severity === 'KRİTİK' && swarmKeysBefore.has(`${sw.id}_${sw.severity}`))
+      .filter(
+        (sw) =>
+          sw.severity === 'KRİTİK' &&
+          (swarmKeysBefore.has(sw.id) || swarmKeysBefore.has(`${sw.id}_${sw.severity}`)),
+      )
       .filter((sw) => {
         if (watches.length > 0) {
           return watches.some(

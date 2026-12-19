@@ -158,7 +158,7 @@ test('a boundary that is gone within 2 hours sends nothing', async () => {
   assert.equal(riskAlerts(later).length, 0);
 });
 
-test('a boundary that differs from the level 2 hours ago and has been stable 30 minutes sends one', async () => {
+test('a non-critical boundary stable 30 minutes does not notify', async () => {
   const history = [];
   for (let ago = 170; ago >= 40; ago -= 10) {
     history.push({ ts: t0 - ago * MINUTE, score: 46, level: 'ORTA' });
@@ -202,8 +202,7 @@ test('a boundary that differs from the level 2 hours ago and has been stable 30 
       nowMs: t0 + 30 * MINUTE,
     }),
   );
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].title, '▲ Risk Arttı: Ege hold (80 km)');
+  assert.equal(sent.length, 0);
 
   resetNotificationCachesForTests();
   const again = await evaluateAndDispatchNotifications({
@@ -214,10 +213,10 @@ test('a boundary that differs from the level 2 hours ago and has been stable 30 
     windowDays: 30,
     nowMs: t0 + 40 * MINUTE,
   });
-  assert.equal(riskAlerts(again).length, 1);
+  assert.equal(riskAlerts(again).length, 0);
 });
 
-test('a large jump stable 30 minutes sends one without waiting 2 hours', async () => {
+test('a non-critical large jump stable 30 minutes does not notify', async () => {
   writeState({
     reg_jump: {
       score: 50,
@@ -259,6 +258,157 @@ test('a large jump stable 30 minutes sends one without waiting 2 hours', async (
       nowMs: t0 + 30 * MINUTE,
     }),
   );
+  assert.equal(sent.length, 0);
+});
+
+test('İstanbul DÜŞÜK to ORTA does not notify', async () => {
+  writeState({
+    reg_ist: {
+      score: 21,
+      level: 'DÜŞÜK',
+      updatedAtMs: t0 - MINUTE,
+      name: 'İstanbul (80 km)',
+    },
+  });
+  const armed = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [],
+    regionalForecasts: [forecast('ist', 'İstanbul', 49, 'ORTA')],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: t0,
+  });
+  assert.equal(riskAlerts(armed).length, 0);
+  resetNotificationCachesForTests();
+  const sent = riskAlerts(
+    await evaluateAndDispatchNotifications({
+      events: [],
+      swarms: [],
+      regionalForecasts: [forecast('ist', 'İstanbul', 49, 'ORTA')],
+      criticalSurgeHits: [],
+      windowDays: 30,
+      nowMs: t0 + 30 * MINUTE,
+    }),
+  );
+  assert.equal(sent.length, 0);
+});
+
+test('Aydın ORTA to YÜKSEK does not notify', async () => {
+  writeState({
+    reg_aydin: {
+      score: 50,
+      level: 'ORTA',
+      updatedAtMs: t0 - MINUTE,
+      name: 'Aydın (80 km)',
+    },
+  });
+  const early = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [],
+    regionalForecasts: [forecast('aydin', 'Aydın', 64, 'YÜKSEK')],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: t0,
+  });
+  assert.equal(riskAlerts(early).length, 0);
+  resetNotificationCachesForTests();
+  const sent = riskAlerts(
+    await evaluateAndDispatchNotifications({
+      events: [],
+      swarms: [],
+      regionalForecasts: [forecast('aydin', 'Aydın', 64, 'YÜKSEK')],
+      criticalSurgeHits: [],
+      windowDays: 30,
+      nowMs: t0 + 30 * MINUTE,
+    }),
+  );
+  assert.equal(sent.length, 0);
+});
+
+test('Manisa YÜKSEK to KRİTİK notifies after 30 minutes without a 2-hour lookback', async () => {
+  writeState({
+    reg_manisa: {
+      score: 66,
+      level: 'YÜKSEK',
+      updatedAtMs: t0 - MINUTE,
+      name: 'Manisa (80 km)',
+    },
+  });
+
+  const armed = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [],
+    regionalForecasts: [forecast('manisa', 'Manisa', 79, 'KRİTİK')],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: t0,
+  });
+  assert.equal(riskAlerts(armed).length, 0);
+
+  resetNotificationCachesForTests();
+  const early = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [],
+    regionalForecasts: [forecast('manisa', 'Manisa', 79, 'KRİTİK')],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: t0 + 29 * MINUTE,
+  });
+  assert.equal(riskAlerts(early).length, 0);
+
+  resetNotificationCachesForTests();
+  const sent = riskAlerts(
+    await evaluateAndDispatchNotifications({
+      events: [],
+      swarms: [],
+      regionalForecasts: [forecast('manisa', 'Manisa', 79, 'KRİTİK')],
+      criticalSurgeHits: [],
+      windowDays: 30,
+      nowMs: t0 + 30 * MINUTE,
+    }),
+  );
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].title, '▲ Risk Arttı: Aydın jump (80 km)');
+  assert.equal(sent[0].title, '▲ Risk Arttı: Manisa (80 km)');
+  assert.equal(sent[0].type, 'RISK_INCREASE');
+});
+
+test('a confirmed risk fall updates state and creates no notification', async () => {
+  writeState({
+    reg_fall: {
+      score: 80,
+      level: 'KRİTİK',
+      updatedAtMs: t0 - 180 * MINUTE,
+      name: 'Ege fall (80 km)',
+      history: [{ ts: t0 - 180 * MINUTE, score: 80, level: 'KRİTİK' }],
+    },
+  });
+
+  const armed = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [],
+    regionalForecasts: [forecast('fall', 'Ege fall', 60, 'YÜKSEK')],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: t0,
+  });
+  assert.equal(riskAlerts(armed).length, 0);
+
+  resetNotificationCachesForTests();
+  const settled = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [],
+    regionalForecasts: [forecast('fall', 'Ege fall', 60, 'YÜKSEK')],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: t0 + 30 * MINUTE,
+  });
+  assert.equal(settled.filter((item) => item.type === 'RISK_DECREASE' || item.title.includes('Risk Azaldı')).length, 0);
+
+  const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'notification-state.json'), 'utf8')) as {
+    regionRiskSnapshots: Record<string, { score: number; level: string }>;
+    alertHistory: { type: string; title: string }[];
+  };
+  assert.equal(saved.regionRiskSnapshots.reg_fall.level, 'YÜKSEK');
+  assert.equal(saved.regionRiskSnapshots.reg_fall.score, 60);
+  assert.equal(saved.alertHistory.filter((item) => item.type === 'RISK_DECREASE').length, 0);
 });

@@ -391,3 +391,133 @@ test('daily reminder is once per Istanbul day and only while stress rises', asyn
   };
   assert.equal(persisted.lastCriticalReminderDayKey, criticalReminderDayKey(morning));
 });
+
+function policySwarm(partial: Partial<SwarmAlert>): SwarmAlert {
+  return {
+    id: 'swarm_policy',
+    regionName: 'Politika Kümesi',
+    province: 'Manisa',
+    centerLat: 38.6,
+    centerLon: 27.4,
+    radiusKm: 40,
+    clusterRadiusKm: 12,
+    severity: 'KRİTİK',
+    eventCount24h: 8,
+    eventCount72h: 14,
+    baselineDailyAvg: 5,
+    rateRatio: 1.6,
+    zScore: 4,
+    maxMagnitude: 4,
+    avgDepthKm: 8,
+    bValueLocal: null,
+    energyRatio: 1,
+    detectedAt: '19.12.2026 10:00:00',
+    summary: 'Son 24 saatte 8 deprem. Aktivite hızı normalin 1.6 katı, en büyük M 4.0.',
+    recentEvents: [],
+    ...partial,
+  };
+}
+
+test('Aktivite Artışı is only the first KRİTİK swarm at least 1.5× baseline', async () => {
+  const stateFile = path.join(tmp, 'notification-state.json');
+  const now = Date.parse('2026-12-19T08:00:00Z');
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({
+      initialized: true,
+      notifiedEventIds: [],
+      notifiedEventFingerprints: [],
+      notifiedSwarmKeys: [],
+      notifiedHitIds: [],
+      regionRiskSnapshots: {},
+      alertHistory: [],
+      lastCriticalReminderDayKey: 'already-sent',
+    }),
+  );
+  resetNotificationCachesForTests();
+
+  const high = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [policySwarm({ id: 'swarm_high', severity: 'YÜKSEK', rateRatio: 2.4, regionName: 'Yüksek Kümesi' })],
+    regionalForecasts: [],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: now,
+  });
+  assert.equal(high.filter((item) => item.title.startsWith('Aktivite Artışı')).length, 0);
+
+  resetNotificationCachesForTests();
+  const quiet = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [
+      policySwarm({
+        id: 'swarm_balikesir',
+        rateRatio: 0.8,
+        regionName: 'Balıkesir Kümesi',
+        summary: 'Aktivite hızı normalin 0.8 katı, en büyük M 4.0.',
+      }),
+    ],
+    regionalForecasts: [],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: now + 1000,
+  });
+  assert.equal(quiet.filter((item) => item.title.startsWith('Aktivite Artışı')).length, 0);
+
+  resetNotificationCachesForTests();
+  const barely = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [
+      policySwarm({
+        id: 'swarm_manisa_rate',
+        rateRatio: 1.1,
+        regionName: 'Manisa Kümesi',
+        summary: 'Aktivite hızı normalin 1.1 katı, en büyük M 4.0.',
+      }),
+    ],
+    regionalForecasts: [],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: now + 2000,
+  });
+  assert.equal(barely.filter((item) => item.title.startsWith('Aktivite Artışı')).length, 0);
+
+  resetNotificationCachesForTests();
+  const first = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [
+      policySwarm({
+        id: 'swarm_critical',
+        eventCount24h: 13,
+        rateRatio: 1.5,
+        regionName: 'Kritik Kümesi',
+      }),
+    ],
+    regionalForecasts: [],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: now + 3000,
+  });
+  const artis = first.filter((item) => item.title.startsWith('Aktivite Artışı'));
+  assert.equal(artis.length, 1);
+  assert.equal(artis[0].title, 'Aktivite Artışı (KRİTİK): Kritik Kümesi');
+
+  resetNotificationCachesForTests();
+  const ticked = await evaluateAndDispatchNotifications({
+    events: [],
+    swarms: [
+      policySwarm({
+        id: 'swarm_critical',
+        eventCount24h: 14,
+        rateRatio: 1.7,
+        regionName: 'Kritik Kümesi',
+        summary: 'Son 24 saatte 14 deprem. Aktivite hızı normalin 1.7 katı, en büyük M 4.0.',
+      }),
+    ],
+    regionalForecasts: [],
+    criticalSurgeHits: [],
+    windowDays: 30,
+    nowMs: now + 4000,
+  });
+  assert.equal(ticked.filter((item) => item.title.startsWith('Aktivite Artışı')).length, 1);
+});
