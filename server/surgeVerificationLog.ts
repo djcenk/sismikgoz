@@ -6,6 +6,7 @@ import type {
   EarthquakeEvent,
   SwarmAlert,
 } from '../src/types/seismic.ts';
+import { CLUSTER_FOCUS_RADIUS_KM } from './clusterFocus.ts';
 import { isCriticalActivity } from './criticalRules.ts';
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
 
@@ -157,6 +158,19 @@ export function syncCriticalSurgeVerification(params: {
         initialMaxMag: sw.maxMagnitude,
       };
       store.watches.push(watch);
+      dirty = true;
+    }
+  }
+
+  // Watches left open after the swarm drops off still follow the focus radius.
+  for (const watch of store.watches) {
+    if (watch.expiresAtMs < nowMs || watch.radiusKm <= CLUSTER_FOCUS_RADIUS_KM) continue;
+    const match = swarms.find(
+      (sw) => haversineKm(watch.centerLat, watch.centerLon, sw.centerLat, sw.centerLon) <= Math.max(45, radiusKm * 0.9),
+    );
+    const capKm = match ? Math.max(CLUSTER_FOCUS_RADIUS_KM, match.radiusKm) : CLUSTER_FOCUS_RADIUS_KM;
+    if (watch.radiusKm > capKm) {
+      watch.radiusKm = capKm;
       dirty = true;
     }
   }
