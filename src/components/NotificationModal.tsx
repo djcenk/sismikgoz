@@ -37,7 +37,7 @@ interface NotificationModalProps {
   onFocusPoint: (lat: number, lon: number, zoom?: number) => void;
 }
 
-const DIAMETER_OPTIONS = [50, 75, 100, 150, 200, 250, 300];
+const DIAMETER_OPTIONS = [40, 50, 60, 70, 80];
 const MAGNITUDE_OPTIONS = [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0];
 
 export default function NotificationModal({
@@ -70,7 +70,7 @@ export default function NotificationModal({
   const [citySearch, setCitySearch] = useState('');
   const [filterReady, setFilterReady] = useState(false);
   const [selectedCity, setSelectedCity] = useState('İstanbul');
-  const [selectedDiameterKm, setSelectedDiameterKm] = useState(150);
+  const [selectedDiameterKm, setSelectedDiameterKm] = useState(80);
   const [selectedRuleMag, setSelectedRuleMag] = useState(3.5);
   const [selectedRiskChange, setSelectedRiskChange] = useState(true);
 

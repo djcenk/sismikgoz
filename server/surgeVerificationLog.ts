@@ -127,7 +127,7 @@ export function syncCriticalSurgeVerification(params: {
         haversineKm(w.centerLat, w.centerLon, sw.centerLat, sw.centerLon) <= Math.max(45, radiusKm * 0.9),
     );
 
-    const clusterRadiusKm = sw.clusterRadiusKm > 0 ? sw.clusterRadiusKm : radiusKm;
+    const focusRadiusKm = sw.radiusKm > 0 ? sw.radiusKm : radiusKm;
 
     if (existing) {
       if (sw.rateRatio > existing.rateRatio || sw.zScore > existing.zScore) {
@@ -135,8 +135,8 @@ export function syncCriticalSurgeVerification(params: {
         existing.zScore = Math.max(existing.zScore, sw.zScore);
         dirty = true;
       }
-      if (clusterRadiusKm < existing.radiusKm) {
-        existing.radiusKm = clusterRadiusKm;
+      if (existing.radiusKm !== focusRadiusKm) {
+        existing.radiusKm = focusRadiusKm;
         dirty = true;
       }
     } else {
@@ -146,7 +146,7 @@ export function syncCriticalSurgeVerification(params: {
         province: sw.province,
         centerLat: sw.centerLat,
         centerLon: sw.centerLon,
-        radiusKm: clusterRadiusKm,
+        radiusKm: focusRadiusKm,
         detectedAtMs: nowMs,
         detectedAtStr: formatIstanbulTime(nowMs),
         expiresAtMs: nowMs + WATCH_WINDOW_MS,

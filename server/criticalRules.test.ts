@@ -140,7 +140,7 @@ test('chronic zone is not critical on a weak z-score alone', () => {
   assert.equal(quiet[0].severity, 'KRİTİK');
 });
 
-test('M>=4 outside the cluster radius is not a follow-up hit', () => {
+test('M>=4 outside the cluster focus radius is not a follow-up hit', () => {
   resetSurgeVerificationForTests();
   const now = Date.parse('2026-06-20T09:00:00Z');
   const centerLat = 39.2;
@@ -151,7 +151,7 @@ test('M>=4 outside the cluster radius is not a follow-up hit', () => {
     province: 'Balıkesir',
     centerLat,
     centerLon,
-    radiusKm: 75,
+    radiusKm: 40,
     clusterRadiusKm: 18,
     severity: 'KRİTİK',
     eventCount24h: 20,
@@ -168,7 +168,7 @@ test('M>=4 outside the cluster radius is not a follow-up hit', () => {
     recentEvents: [],
   } satisfies SwarmAlert;
 
-  const inside = quake('inside-m4', centerLat + 8 / 111, centerLon, 4.2, now + 2 * 60 * 60 * 1000);
+  const inside = quake('inside-m4', centerLat + 30 / 111, centerLon, 4.2, now + 2 * 60 * 60 * 1000);
   const outside = quake('outside-m4', centerLat + 50 / 111, centerLon, 4.0, now + 4 * 60 * 60 * 1000);
   inside.location = 'Küme içi';
   outside.location = 'Küme dışı';
@@ -177,12 +177,12 @@ test('M>=4 outside the cluster radius is not a follow-up hit', () => {
     swarms: [swarm],
     fullCatalog: [inside, outside],
     nowMs: now,
-    radiusKm: 75,
+    radiusKm: 40,
   });
 
   assert.equal(result.criticalSurgeHits.length, 1);
   assert.equal(result.criticalSurgeHits[0].eventId, 'inside-m4');
-  assert.ok(result.criticalSurgeHits[0].distanceKm < 18);
+  assert.ok(result.criticalSurgeHits[0].distanceKm < 40);
   assert.ok(result.criticalSurgeHits[0].distanceKm > 0);
   const message = formatSurgeHitMessage(result.criticalSurgeHits[0]);
   assert.match(message, /küme merkezine \d+(\.\d+)? km/);

@@ -55,7 +55,7 @@ function calcDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number):
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('map');
   const [windowDays, setWindowDays] = useState<number>(30);
-  const [diameterKm, setDiameterKm] = useState<number>(150);
+  const [diameterKm] = useState<number>(80);
   const [isDark, setIsDark] = useState<boolean>(true);
 
   const [data, setData] = useState<ForecastResponse | null>(null);
@@ -705,22 +705,11 @@ export default function App() {
               title="Bölgesel analiz ve uyarı çapı"
             >
               <span className="px-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                Çap
+                Odak
               </span>
-              {[100, 150, 200, 250].map((km) => (
-                <button
-                  key={km}
-                  type="button"
-                  onClick={() => setDiameterKm(km)}
-                  className={`px-2 py-1 text-xs font-mono tabular-nums rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    diameterKm === km
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  {km} km
-                </button>
-              ))}
+              <span className="px-2 py-1 text-xs font-mono tabular-nums text-slate-800 dark:text-slate-100">
+                {diameterKm} km
+              </span>
             </div>
 
             <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0F141F] border border-slate-200 dark:border-slate-800">

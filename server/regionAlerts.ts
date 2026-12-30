@@ -70,7 +70,12 @@ function loadStore(): RegionAlertStore {
       memoryStore = {
         pushoverAppToken: typeof parsed.pushoverAppToken === 'string' ? parsed.pushoverAppToken : '',
         pushoverUserKey: typeof parsed.pushoverUserKey === 'string' ? parsed.pushoverUserKey : '',
-        regions: Array.isArray(parsed.regions) ? parsed.regions.filter(isRegion) : [],
+        regions: Array.isArray(parsed.regions)
+          ? parsed.regions.filter(isRegion).map((region) => ({
+              ...region,
+              radiusKm: Math.min(40, Math.max(5, Math.round(region.radiusKm))),
+            }))
+          : [],
       };
       return memoryStore;
     }
@@ -135,8 +140,8 @@ export function addWatchedRegion(cityInput: string, radiusKm: number): WatchedRe
     (error as Error & { status?: number }).status = 400;
     throw error;
   }
-  if (!Number.isFinite(radiusKm) || radiusKm < 5 || radiusKm > 500) {
-    const error = new Error('Yarıçap 5 ile 500 km arasında olmalıdır.');
+  if (!Number.isFinite(radiusKm) || radiusKm < 5 || radiusKm > 40) {
+    const error = new Error('Yarıçap 5 ile 40 km arasında olmalıdır.');
     (error as Error & { status?: number }).status = 400;
     throw error;
   }

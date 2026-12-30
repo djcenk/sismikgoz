@@ -14,6 +14,7 @@ import type {
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
 import { isCriticalActivity } from './criticalRules.ts';
 import { syncCriticalSurgeVerification } from './surgeVerificationLog.ts';
+import { CLUSTER_FOCUS_DIAMETER_KM, CLUSTER_FOCUS_RADIUS_KM } from './clusterFocus.ts';
 
 function pointToSegmentKm(
   lat: number,
@@ -133,16 +134,16 @@ export function detectSwarms(
   recentEvents: EarthquakeEvent[],
   catalogEvents: EarthquakeEvent[],
   nowMs: number,
-  radiusKm = 75,
+  radiusKm = CLUSTER_FOCUS_RADIUS_KM,
 ): SwarmAlert[] {
   const oneDayMs = 24 * 60 * 60 * 1000;
   const threeDaysMs = 72 * 60 * 60 * 1000;
 
   const events24h = recentEvents.filter((e) => nowMs - e.timestamp <= oneDayMs);
   const events72h = recentEvents.filter((e) => nowMs - e.timestamp <= threeDaysMs);
-  const seedRadiusKm = Math.min(135, Math.max(25, radiusKm * 0.88));
-  const baselineRadiusKm = Math.round(radiusKm * 1.15);
-  const localCatalogRadiusKm = Math.round(radiusKm * 1.25);
+  const seedRadiusKm = Math.min(radiusKm, Math.max(20, radiusKm * 0.88));
+  const baselineRadiusKm = radiusKm;
+  const localCatalogRadiusKm = radiusKm;
 
   // Also include significant M >= 3.8 events or spatial clusters
   const visited = new Set<string>();
@@ -272,7 +273,7 @@ export function detectSwarms(
       province: topProvince,
       centerLat: Number(centerLat.toFixed(4)),
       centerLon: Number(centerLon.toFixed(4)),
-      radiusKm,
+      radiusKm: Number(Math.max(radiusKm, clusterRadiusKm).toFixed(1)),
       clusterRadiusKm,
       severity,
       eventCount24h: cluster24h.length,
@@ -291,7 +292,7 @@ export function detectSwarms(
   }
 
   // Deduplicate nearby swarms within ~diameter
-  const dedupKm = Math.max(45, radiusKm * 1.05);
+  const dedupKm = Math.max(25, radiusKm * 0.75);
   const deduped: SwarmAlert[] = [];
   alerts.sort((a, b) => b.zScore - a.zScore || b.maxMagnitude - a.maxMagnitude);
   for (const al of alerts) {
@@ -423,7 +424,7 @@ function buildRegionalForecasts(
   swarms: SwarmAlert[],
   windowDays: number,
   nowMs: number,
-  radiusKm = 75,
+  radiusKm = CLUSTER_FOCUS_RADIUS_KM,
 ): RegionalForecast[] {
   const oneDayMs = 24 * 60 * 60 * 1000;
   const sevenDaysMs = 7 * oneDayMs;
@@ -839,7 +840,7 @@ export function buildForecastSnapshot(params: {
     lastUpdatedAfad,
     sourceHealth,
     windowDays,
-    diameterKm = 150,
+    diameterKm = CLUSTER_FOCUS_DIAMETER_KM,
   } = params;
   const radiusKm = Number((diameterKm / 2).toFixed(1));
 

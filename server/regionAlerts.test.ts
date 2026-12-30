@@ -59,7 +59,7 @@ test('notify only when the risk level changes', async () => {
     {
       id: 'ankara',
       city: 'Ankara',
-      radiusKm: 50,
+      radiusKm: 40,
       latitude: 39.9334,
       longitude: 32.8597,
       lastNotifiedLevel: null,
@@ -101,7 +101,7 @@ test('notify only when the risk level changes', async () => {
     send,
   });
   assert.equal(dropped.length, 1);
-  assert.match(dropped[0], /Ankara \(50 km\)/);
+  assert.match(dropped[0], /Ankara \(40 km\)/);
   assert.match(dropped[0], /→ DÜŞÜK/);
 
   const steady = await evaluateRegionAlerts({
@@ -128,7 +128,7 @@ test('empty pushover keys skip the HTTP call', async () => {
     {
       id: 'ankara',
       city: 'Ankara',
-      radiusKm: 50,
+      radiusKm: 40,
       latitude: 39.9334,
       longitude: 32.8597,
       lastNotifiedLevel: 'DÜŞÜK',

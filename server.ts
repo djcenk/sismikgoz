@@ -20,6 +20,7 @@ import {
 } from './server/seismicService.ts';
 import type { NotificationSettingsSavePayload } from './src/types/seismic.ts';
 import { APP_BASE_PATH } from './basePath.ts';
+import { CLUSTER_FOCUS_DIAMETER_KM } from './server/clusterFocus.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,7 +39,7 @@ const PORT = Number(process.env.PORT) || 3000;
 let isBackgroundMonitorRunning = false;
 let lastBackgroundSyncIso: string | null = null;
 
-async function runOverviewCycle(windowDays = 30, diameterKm = 150, evaluateAlerts = false) {
+async function runOverviewCycle(windowDays = 30, diameterKm = CLUSTER_FOCUS_DIAMETER_KM, evaluateAlerts = false) {
   const [live, historicalCatalog] = await Promise.all([
     getLiveSources(),
     getHistoricalAfadCatalog(windowDays),
@@ -82,7 +83,7 @@ async function runBackgroundMonitorCycle() {
   if (isBackgroundMonitorRunning) return;
   isBackgroundMonitorRunning = true;
   try {
-    await runOverviewCycle(30, 150, true);
+    await runOverviewCycle(30, CLUSTER_FOCUS_DIAMETER_KM, true);
     lastBackgroundSyncIso = new Date().toISOString();
   } catch (err) {
     console.warn('Arka plan sismik izleme döngüsü hatası:', err);
@@ -168,8 +169,8 @@ app.get('/api/seismic/overview', async (req, res) => {
 
     const rawDiameter = Number(req.query.diameterKm);
     const diameterKm = Number.isFinite(rawDiameter)
-      ? Math.min(300, Math.max(50, Math.round(rawDiameter)))
-      : 150;
+      ? Math.min(CLUSTER_FOCUS_DIAMETER_KM, Math.max(40, Math.round(rawDiameter)))
+      : CLUSTER_FOCUS_DIAMETER_KM;
 
     const snapshot = await runOverviewCycle(windowDays, diameterKm, false);
 

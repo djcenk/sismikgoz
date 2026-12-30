@@ -407,7 +407,7 @@ export default function SeismicMap({
     }
   }, [events, showEvents, selectedEvent, onSelectEvent]);
 
-  // Render 100 km diameter (50 km radius) focused region ring
+  // Render the focused region ring at the monitored radius
   useEffect(() => {
     const focusLayer = focusLayerRef.current;
     if (!focusLayer) return;

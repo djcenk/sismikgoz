@@ -19,6 +19,7 @@ import {
   shouldSendCriticalDailyReminder,
 } from './criticalRules.ts';
 import { resolveDataDir } from './dataDir.ts';
+import { CLUSTER_FOCUS_DIAMETER_KM } from './clusterFocus.ts';
 import { estimateGutenbergRichter } from './forecastEngine.ts';
 import { formatIstanbulTime, haversineKm } from './seismicService.ts';
 
@@ -191,7 +192,15 @@ function loadSettings(): StoredNotificationSettings {
         ...DEFAULT_STORED_SETTINGS,
         ...parsed,
         watchedProvinces: Array.isArray(parsed.watchedProvinces) ? parsed.watchedProvinces : [],
-        regionWatches: Array.isArray(parsed.regionWatches) ? parsed.regionWatches : [],
+        regionWatches: Array.isArray(parsed.regionWatches)
+          ? parsed.regionWatches.map((watch) => ({
+              ...watch,
+              diameterKm: Math.min(
+                CLUSTER_FOCUS_DIAMETER_KM,
+                Math.max(40, Math.round(Number(watch.diameterKm) || CLUSTER_FOCUS_DIAMETER_KM)),
+              ),
+            }))
+          : [],
       };
       return cachedSettings;
     }
@@ -343,8 +352,8 @@ function sanitizeRegionWatches(rawList: unknown): RegionWatchRule[] {
     }
 
     const diameterKm = Number.isFinite(Number(obj.diameterKm))
-      ? Math.min(400, Math.max(50, Math.round(Number(obj.diameterKm))))
-      : 150;
+      ? Math.min(CLUSTER_FOCUS_DIAMETER_KM, Math.max(40, Math.round(Number(obj.diameterKm))))
+      : CLUSTER_FOCUS_DIAMETER_KM;
     const minMagnitude = Number.isFinite(Number(obj.minMagnitude))
       ? Math.min(7.0, Math.max(1.5, Number(Number(obj.minMagnitude).toFixed(1))))
       : 3.5;
